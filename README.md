@@ -6,7 +6,7 @@ Unlike static task boards or spreadsheets, CollabFlow treats workflows as execut
 
 ---
 
-## 🚩 Problem
+##  Problem
 
 Teams rely on spreadsheets, Slack messages, and ad-hoc scripts to manage operational workflows like approvals, reviews, and handoffs.  
 These tools break down when:
@@ -20,7 +20,7 @@ The result is manual work, unclear state, and costly mistakes.
 
 ---
 
-## 💡 Solution
+##  Solution
 
 CollabFlow provides:
 
@@ -34,7 +34,7 @@ The goal is to replace brittle manual workflows with a system that behaves like 
 
 ---
 
-## 🧱 Core Features (MVP)
+##  Core Features (MVP)
 
 - Visual node-based workflow editor
 - Real-time multi-user collaboration
@@ -44,7 +44,7 @@ The goal is to replace brittle manual workflows with a system that behaves like 
 
 ---
 
-## 🏗️ Architecture Overview
+## Architecture Overview
 
 **High-level system design:**
 
@@ -68,7 +68,7 @@ Workflows are stored as directed graphs and executed asynchronously using a work
 
 ---
 
-## ⚙️ Tech Stack
+##  Tech Stack
 
 ### Frontend
 - React

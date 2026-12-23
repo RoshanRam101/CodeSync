@@ -1,90 +1,319 @@
-# CollabFlow
 
-**CollabFlow** is a real-time collaborative workflow platform that lets teams design, execute, and monitor multi-step business processes with live multi-user editing and asynchronous execution.
+# CodeSync
 
-Unlike static task boards or spreadsheets, CollabFlow treats workflows as executable state machines—making complex operational processes visible, auditable, and reliable.
+**Real-Time, Host-Independent Collaborative Coding**
 
----
+CodeSync is a real-time collaborative coding platform that enables multiple developers to simultaneously edit, synchronize, and manage shared codebases directly within Visual Studio Code.
 
-##  Problem
+Unlike traditional host-dependent collaboration tools, CodeSync is designed around a persistent, cloud-hosted synchronization architecture. Developers can collaborate on the same files without relying on any single participant's computer to remain online.
 
-Teams rely on spreadsheets, Slack messages, and ad-hoc scripts to manage operational workflows like approvals, reviews, and handoffs.  
-These tools break down when:
+Changes are synchronized across connected users, persisted independently of their devices, and delivered to returning collaborators when they reconnect.
 
-- Multiple people edit the same process
-- Steps depend on prior execution
-- Failures need retries or audits
-- Ownership and permissions matter
-
-The result is manual work, unclear state, and costly mistakes.
+**The goal is simple: Code together, stay in sync, and keep building—even when collaborators disconnect.**
 
 ---
 
-##  Solution
+## Problem
 
-CollabFlow provides:
+Traditional collaborative development workflows often rely on Git-based coordination or temporary live-sharing sessions.
 
-- A visual workflow builder
-- Real-time collaboration (Google Docs–style editing)
-- An execution engine that runs workflows asynchronously
-- Live execution tracking and failure handling
-- Role-based access control
+While these approaches are effective, they introduce limitations:
 
-The goal is to replace brittle manual workflows with a system that behaves like real software.
+- **Host dependency:** Some live collaboration tools require the session host to remain online.
+- **Concurrent editing:** Multiple developers modifying the same code can introduce conflicting changes.
+- **Synchronization overhead:** Developers frequently need to commit, push, pull, or merge changes to stay synchronized.
+- **Limited persistence:** Temporary collaboration sessions do not necessarily preserve an independently accessible shared workspace.
+- **Collaboration visibility:** Developers may lack clear indicators of who is actively editing specific sections of code.
+
+These limitations can interrupt collaborative development and make real-time teamwork more difficult.
 
 ---
 
-##  Core Features (MVP)
+## Solution
 
-- Visual node-based workflow editor
-- Real-time multi-user collaboration
-- Executable workflows with step-by-step state transitions
-- Live execution status updates
-- Role-based permissions (Owner / Editor / Viewer)
+CodeSync aims to provide a persistent, real-time collaborative development environment integrated directly into Visual Studio Code.
+
+The platform is designed to support:
+
+- Real-time multi-user code editing
+- Persistent, host-independent collaboration sessions
+- Automatic synchronization of shared project files
+- Colored cursors, user identities, and live editing indicators
+- Conflict-free concurrent text synchronization using CRDTs
+- Offline reconnection and recovery
+- Optional line-level editing protection
+- Secure workspace access and collaboration permissions
+
+Unlike temporary live-sharing sessions, CodeSync will maintain shared project state independently of individual developers' computers.
+
+When a developer disconnects, other collaborators can continue working. Upon reconnection, the returning developer receives the latest synchronized changes.
+
+---
+
+## Core Features (MVP)
+
+### 1. Real-Time Collaborative Editing
+
+Multiple developers can simultaneously edit the same source file within Visual Studio Code.
+
+- Synchronize text changes through WebSockets
+- Support concurrent insertions, modifications, and deletions
+- Merge concurrent text operations using Yjs CRDTs
+- Maintain consistent document state across connected clients
+
+### 2. Host-Independent Collaboration
+
+Collaboration sessions operate through a persistent synchronization server rather than a single developer's machine.
+
+- Allow participants to disconnect independently
+- Preserve shared documents after users leave
+- Continue collaboration without the original session creator
+- Restore synchronized document state when users reconnect
+
+### 3. Live User Presence
+
+Each connected developer is identified within the shared editing environment.
+
+- Display collaborator names and assigned colors
+- Show remote cursor positions and selections
+- Highlight active editing regions
+- Display connected collaborators within VS Code
+
+### 4. Persistent File Synchronization
+
+Shared documents are stored independently of individual client devices.
+
+- Persist synchronized document state on the server
+- Synchronize changes to local files when clients reconnect
+- Support automatic recovery after temporary disconnections
+- Prevent stale client copies from silently overwriting newer shared state
+
+### 5. Multi-File Collaboration
+
+Extend synchronization beyond individual documents to support shared development projects.
+
+- Synchronize multiple source files
+- Track shared workspace structure
+- Handle file creation, modification, and deletion
+- Maintain consistent project state across collaborators
+
+---
+
+## Advanced Features (Planned)
+
+### Protected Editing Mode
+
+CodeSync will introduce an optional line-level or range-level locking mechanism designed to prevent conflicting modifications to actively edited code.
+
+- Assign temporary editing locks to users
+- Highlight protected code regions using collaborator colors
+- Prevent unauthorized edits to locked regions
+- Automatically release inactive or disconnected locks
+- Support lock requests and ownership transfers
+
+Unlike conventional concurrent editing, Protected Editing Mode will provide explicit control over which developer can modify a particular code region.
+
+### Version History and Recovery
+
+- Maintain historical document revisions
+- Restore previous file states
+- Track changes across collaboration sessions
+- Recover from accidental deletions or unwanted modifications
+
+### Workspace Permissions
+
+- Authenticate collaborating developers
+- Support workspace owners, editors, and viewers
+- Restrict unauthorized access to shared codebases
+- Manage collaboration invitations and permissions
 
 ---
 
 ## Architecture Overview
 
-**High-level system design:**
+CodeSync follows a client-server architecture with persistent shared document synchronization.
 
-### Frontend
-- React + TypeScript
-- Node-based editor (React Flow)
-- WebSocket client for real-time sync
+### VS Code Extension
 
-### Backend
-- Node.js (NestJS)
-- REST APIs for workflow management
-- WebSocket gateway for collaboration
-- Background workers for workflow execution
+**Technologies:** TypeScript, VS Code Extension API, Yjs
+
+Responsibilities:
+
+- Integrate collaboration features into Visual Studio Code
+- Observe and synchronize local document changes
+- Apply remote document updates to local editors
+- Display collaborator cursors, selections, and identities
+- Manage collaboration sessions and connection status
+
+### Synchronization Server
+
+**Technologies:** Node.js, TypeScript, WebSockets, Yjs
+
+Responsibilities:
+
+- Maintain shared collaborative document state
+- Receive and distribute document updates
+- Synchronize concurrent edits using CRDT operations
+- Manage active collaboration sessions
+- Track connected users and collaboration presence
+- Restore document state after reconnects
+
+### Persistence Layer
+
+**Technologies:** PostgreSQL
+
+Responsibilities:
+
+- Store workspace and session metadata
+- Persist shared document state and synchronization updates
+- Maintain user and workspace relationships
+- Support recovery after server restarts
 
 ### Infrastructure
-- PostgreSQL (persistent data)
-- Redis (execution state, pub/sub)
-- BullMQ (job queues)
 
-Workflows are stored as directed graphs and executed asynchronously using a worker-based model.
+**Technologies:** Docker, GitHub Actions
+
+Responsibilities:
+
+- Containerize backend services
+- Provide reproducible development environments
+- Run automated tests and integration checks
+- Support future cloud deployment
 
 ---
 
-##  Tech Stack
+## Synchronization Model
 
-### Frontend
-- React
+CodeSync uses **Yjs**, a Conflict-Free Replicated Data Type (CRDT) framework, to coordinate concurrent text editing.
+
+Each collaborating client maintains a synchronized representation of the shared document.
+
+When a developer makes a change:
+
+1. The VS Code extension captures the local edit.
+2. The edit is applied to the local Yjs document.
+3. The resulting synchronization update is transmitted through WebSockets.
+4. The synchronization server distributes the update to connected collaborators.
+5. Remote clients apply the update to their corresponding documents.
+6. Shared document state is persisted for recovery and future sessions.
+
+Yjs is designed to merge concurrent text operations so replicas eventually converge on consistent document contents.
+
+However, synchronized text does not necessarily guarantee syntactically valid or logically correct code. Version history and optional protected editing will provide additional safeguards.
+
+---
+
+## Host-Independent Collaboration
+
+A central objective of CodeSync is eliminating dependence on the original collaboration host.
+
+### Example Scenario
+
+1. Roshan creates a CodeSync workspace and invites Bob.
+2. Both developers open the same source file in VS Code.
+3. Roshan modifies one function while Bob edits another.
+4. Changes synchronize between both developers in real time.
+5. Roshan closes his laptop and disconnects.
+6. Bob continues editing without interruption.
+7. The synchronization server persists Bob's changes.
+8. Roshan reconnects later and receives the latest document state.
+9. Both developers converge on the same synchronized file contents.
+
+While a device is offline, its local files cannot be updated remotely. CodeSync will synchronize the persisted changes when the device reconnects.
+
+---
+
+## Tech Stack
+
+### VS Code Integration
 - TypeScript
-- React Flow
-- Zustand / Redux Toolkit
+- Visual Studio Code Extension API
+- VS Code Decorations API
+
+### Real-Time Collaboration
+- Yjs (CRDT)
+- WebSockets
+- Awareness and Presence Protocols
 
 ### Backend
-- Node.js (NestJS)
+- Node.js
+- TypeScript
+- Yjs Synchronization Server
+
+### Database
 - PostgreSQL
-- Redis
-- BullMQ
 
-### Real-Time
-- WebSockets / Socket.IO
-
-### DevOps
+### Infrastructure and DevOps
 - Docker
-- CI/CD (planned)
+- Git and GitHub
+- GitHub Actions (planned)
+- Cloud Deployment (planned)
+
+---
+
+## Development Roadmap
+
+### Phase 1 — Project Foundation
+- [ ] Initialize the VS Code extension
+- [ ] Create the Node.js synchronization server
+- [ ] Establish WebSocket communication
+- [ ] Configure local development environment
+
+### Phase 2 — Real-Time Editing
+- [ ] Integrate Yjs document synchronization
+- [ ] Synchronize edits between two VS Code instances
+- [ ] Support simultaneous insertions and deletions
+- [ ] Verify document convergence across clients
+
+### Phase 3 — Persistent Collaboration
+- [ ] Implement server-side document persistence
+- [ ] Restore document state after server restarts
+- [ ] Support independent collaborator disconnections
+- [ ] Synchronize returning clients without overwriting newer changes
+
+### Phase 4 — Collaborative User Experience
+- [ ] Display collaborator names and assigned colors
+- [ ] Render remote cursors and selections
+- [ ] Implement session creation and joining
+- [ ] Display live connection and synchronization status
+
+### Phase 5 — Project-Wide Synchronization
+- [ ] Support multiple shared files
+- [ ] Synchronize file creation, deletion, and renaming
+- [ ] Handle local filesystem changes
+- [ ] Resolve offline synchronization edge cases
+
+### Phase 6 — Protected Editing
+- [ ] Implement temporary line and range locks
+- [ ] Display protected regions using collaborator colors
+- [ ] Enforce lock ownership during edits
+- [ ] Implement lock expiration and renewal
+- [ ] Support optional protected and unrestricted editing modes
+
+### Phase 7 — Reliability and Deployment
+- [ ] Implement authentication and workspace permissions
+- [ ] Add automated concurrency and reconnection tests
+- [ ] Implement version history and recovery
+- [ ] Containerize backend services
+- [ ] Configure CI/CD
+- [ ] Deploy persistent synchronization infrastructure
+
+---
+
+## Project Status
+
+**Status: Planning / Initial Development**
+
+CodeSync is currently in the architecture and development planning stage. The features and technologies described in this README represent the intended design and implementation roadmap, not completed functionality.
+
+Initial development will focus on demonstrating reliable real-time editing between two VS Code instances, followed by persistent synchronization and host-independent collaboration.
+
+---
+
+## Project Vision
+
+CodeSync aims to make real-time collaborative programming as seamless as editing a shared document, while preserving the flexibility of local development environments.
+
+By combining distributed synchronization, persistent cloud storage, and native editor integration, CodeSync seeks to provide a collaborative coding experience that continues even when individual developers disconnect.
+
+**Code together. Stay in sync.**

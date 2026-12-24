@@ -5,6 +5,7 @@ import {
   colorForCollaborator,
   colorWithAlpha,
   pickCollaboratorColor,
+  publishLocalAwareness,
   decodeCursor,
   decodeRelativeIndex,
   encodeCursor,
@@ -51,6 +52,24 @@ describe("awareness sanitization", () => {
     const state = buildLocalAwarenessState("  Roshan\n", "#2563EB", null);
     expect(state.user).toEqual({ name: "Roshan", color: "#2563eb" });
     expect(state.cursor).toBeNull();
+  });
+
+  it("publishes a full local state even if previous state was null", () => {
+    let state: Record<string, unknown> | null = null;
+    publishLocalAwareness(
+      {
+        setLocalState(next) {
+          state = next;
+        }
+      },
+      "Roshan",
+      "#2563eb",
+      null
+    );
+    expect(state).toEqual({
+      user: { name: "Roshan", color: "#2563eb" },
+      cursor: null
+    });
   });
 });
 

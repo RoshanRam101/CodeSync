@@ -190,6 +190,21 @@ export function buildLocalAwarenessState(
   };
 }
 
+/**
+ * y-protocols `setLocalStateField` is a no-op when local state is null.
+ * Always publish the full awareness object with `setLocalState`.
+ */
+export function publishLocalAwareness(
+  awareness: {
+    setLocalState(state: Record<string, unknown> | null): void;
+  },
+  name: string,
+  color: string,
+  cursor: EncodedCursor | null
+): void {
+  awareness.setLocalState(buildLocalAwarenessState(name, color, cursor));
+}
+
 function toByteArray(value: unknown): Uint8Array | null {
   if (!Array.isArray(value) || value.length === 0) {
     return null;

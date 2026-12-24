@@ -4,6 +4,7 @@ import {
   encodeCursor,
   listCollaborators,
   pickCollaboratorColor,
+  publishLocalAwareness,
   sanitizeDisplayName,
   type CollaboratorAwareness,
   type EncodedCursor
@@ -54,6 +55,8 @@ export class PresenceController implements vscode.Disposable {
   private publishTimer: ReturnType<typeof setTimeout> | undefined;
   private renderTimer: ReturnType<typeof setTimeout> | undefined;
   private pendingCursor: EncodedCursor | null | undefined;
+  private lastCursor: EncodedCursor | null = null;
+
   constructor(
     private readonly uri: vscode.Uri,
     private readonly ydoc: Y.Doc,
@@ -70,7 +73,7 @@ export class PresenceController implements vscode.Disposable {
         excludeClientId: awareness.clientID
       }).map((item) => item.user.color)
     );
-    this.publishUser();
+    this.publishLocal();
     this.publishCurrentSelection();
 
     this.awareness.on("change", this.onAwarenessChange);
@@ -92,9 +95,10 @@ export class PresenceController implements vscode.Disposable {
   setConnection(connection: PresenceConnection): void {
     this.connection = connection;
     if (connection === "connected") {
-      this.awareness.setLocalState(null);
+      // Never setLocalState(null) here: y-protocols setLocalStateField is a
+      // no-op afterward, so remotes would never see this client again.
       this.ensureUniqueColor();
-      this.publishUser();
+      this.publishLocal();
       this.publishCurrentSelection(true);
     }
     this.scheduleRender();
@@ -107,7 +111,7 @@ export class PresenceController implements vscode.Disposable {
       return;
     }
     this.displayName = sanitized;
-    this.publishUser();
+    this.publishLocal();
     this.emit();
   }
 
@@ -140,8 +144,7 @@ export class PresenceController implements vscode.Disposable {
       clearTimeout(this.renderTimer);
     }
     this.awareness.off("change", this.onAwarenessChange);
-    this.awareness.setLocalStateField("cursor", null);
-    this.awareness.setLocalStateField("user", null);
+    this.awareness.setLocalState(null);
     this.clearDecorations();
     for (const disposable of this.disposables) {
       disposable.dispose();
@@ -149,6 +152,7 @@ export class PresenceController implements vscode.Disposable {
   }
 
   private onAwarenessChange = ({
+    added,
     removed
   }: {
     added: number[];
@@ -160,6 +164,12 @@ export class PresenceController implements vscode.Disposable {
     }
     if (this.connection === "connected") {
       this.ensureUniqueColor();
+    }
+    if (added.length > 0 || removed.length > 0) {
+      const remotes = this.remoteCollaborators();
+      console.log(
+        `[codesync] presence ${this.displayName} remotes=${remotes.length} names=${remotes.map((item) => item.user.name).join(",") || "-"}`
+      );
     }
     this.scheduleRender();
     this.emit();
@@ -221,14 +231,20 @@ export class PresenceController implements vscode.Disposable {
     if (this.disposed) {
       return;
     }
-    this.awareness.setLocalStateField("cursor", cursor);
+    this.lastCursor = cursor;
+    this.publishLocal();
   }
 
-  private publishUser(): void {
-    this.awareness.setLocalStateField("user", {
-      name: this.displayName,
-      color: this.color
-    });
+  private publishLocal(): void {
+    if (this.disposed) {
+      return;
+    }
+    publishLocalAwareness(
+      this.awareness,
+      this.displayName,
+      this.color,
+      this.lastCursor
+    );
   }
 
   private ensureUniqueColor(): void {
@@ -246,7 +262,7 @@ export class PresenceController implements vscode.Disposable {
     );
     if (next !== this.color) {
       this.color = next;
-      this.publishUser();
+      this.publishLocal();
     }
   }
 

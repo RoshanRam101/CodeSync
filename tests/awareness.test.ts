@@ -2,7 +2,8 @@ import {
   colorForCollaborator,
   encodeCursor,
   listCollaborators,
-  parseAwarenessState
+  parseAwarenessState,
+  publishLocalAwareness
 } from "@codesync/shared";
 import { MemoryDocumentStore, startSyncServer } from "@codesync/sync-server";
 import { afterEach, describe, expect, it } from "vitest";
@@ -216,6 +217,66 @@ describe("CodeSync awareness protocol", () => {
     attacker.close();
   });
 
+  it("exchanges GUI-style awareness between two live websocket clients", async () => {
+    const server = await start();
+    const room = "cs-gui-presence";
+    const alice = track(connectClient(server.url, room));
+    const bob = track(connectClient(server.url, room));
+    await waitForSync(alice.provider);
+    await waitForSync(bob.provider);
+    alice.ytext.insert(0, "shared.txt");
+    await waitForText(bob.ytext, "shared.txt");
+
+    // Constructor publish, then the post-connect republish used by the extension.
+    publishGui(alice, "Roshan", 0, 0);
+    publishGui(bob, "Bob", 4, 4);
+    publishGui(alice, "Roshan", 0, 0);
+    publishGui(bob, "Bob", 4, 4);
+
+    await waitFor(() => remoteNames(bob).includes("Roshan"));
+    await waitFor(() => remoteNames(alice).includes("Bob"));
+    expect(1 + remotes(alice).length).toBe(2);
+    expect(1 + remotes(bob).length).toBe(2);
+    expect(remoteOf(bob, "Roshan")?.selection).toEqual({ anchor: 0, head: 0 });
+    expect(remoteOf(alice, "Bob")?.selection).toEqual({ anchor: 4, head: 4 });
+
+    alice.destroy();
+    clients.splice(clients.indexOf(alice), 1);
+    await waitFor(() => remotes(bob).length === 0);
+
+    const aliceAgain = track(connectClient(server.url, room));
+    await waitForSync(aliceAgain.provider);
+    publishGui(aliceAgain, "Roshan", 1, 1);
+    await waitFor(() => remoteNames(bob).includes("Roshan"));
+    await waitFor(() => remoteNames(aliceAgain).includes("Bob"));
+    expect(1 + remotes(bob).length).toBe(2);
+  });
+
+  it("cannot republish with setLocalStateField after local state is cleared", async () => {
+    const server = await start();
+    const room = "cs-null-field";
+    const alice = track(connectClient(server.url, room));
+    const bob = track(connectClient(server.url, room));
+    await waitForSync(alice.provider);
+    await waitForSync(bob.provider);
+    publish(alice, "Roshan", 0, 0);
+    await waitFor(() => remoteNames(bob).includes("Roshan"));
+
+    alice.provider.awareness.setLocalState(null);
+    await waitFor(() => remotes(bob).length === 0);
+
+    alice.provider.awareness.setLocalStateField("user", {
+      name: "Roshan",
+      color: "#2563eb"
+    });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(alice.provider.awareness.getLocalState()).toBeNull();
+    expect(remoteNames(bob)).toEqual([]);
+
+    publishGui(alice, "Roshan", 0, 0);
+    await waitFor(() => remoteNames(bob).includes("Roshan"));
+  });
+
   it("ignores awareness payloads that omit a valid user", async () => {
     const server = await start();
     const room = "cs-invalid-user";
@@ -253,6 +314,21 @@ function publish(
   client.provider.awareness.setLocalStateField("user", { name, color });
   client.provider.awareness.setLocalStateField(
     "cursor",
+    encodeCursor(client.ytext, anchor, head)
+  );
+}
+
+function publishGui(
+  client: TestClient,
+  name: string,
+  anchor: number,
+  head: number,
+  color = colorForCollaborator(name, client.provider.awareness.clientID)
+): void {
+  publishLocalAwareness(
+    client.provider.awareness,
+    name,
+    color,
     encodeCursor(client.ytext, anchor, head)
   );
 }

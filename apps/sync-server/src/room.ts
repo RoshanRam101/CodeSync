@@ -1,6 +1,7 @@
 import {
   MAX_AWARENESS_UPDATE_BYTES,
   MESSAGE_AWARENESS,
+  MESSAGE_QUERY_AWARENESS,
   MESSAGE_SYNC,
   YTEXT_FIELD
 } from "@codesync/shared";
@@ -175,6 +176,14 @@ export class CollaborationRoom {
         removed.forEach((id) => controlledIds.delete(id));
       }
     }
+    if (added.length > 0 || removed.length > 0) {
+      console.log(
+        `[codesync] awareness room=${this.name} +${added.length} -${removed.length} states=${this.awareness.getStates().size}`
+      );
+    }
+    if (changed.length === 0) {
+      return;
+    }
     const encoder = encoding.createEncoder();
     encoding.writeVarUint(encoder, MESSAGE_AWARENESS);
     encoding.writeVarUint8Array(
@@ -201,6 +210,9 @@ export class CollaborationRoom {
         case MESSAGE_AWARENESS: {
           const update = decoding.readVarUint8Array(decoder);
           if (update.byteLength > MAX_AWARENESS_UPDATE_BYTES) {
+            console.warn(
+              `[codesync] dropped oversized awareness update room=${this.name} bytes=${update.byteLength}`
+            );
             break;
           }
           awarenessProtocol.applyAwarenessUpdate(
@@ -208,6 +220,10 @@ export class CollaborationRoom {
             update,
             socket
           );
+          break;
+        }
+        case MESSAGE_QUERY_AWARENESS: {
+          this.sendAwarenessSnapshot(socket);
           break;
         }
         default:

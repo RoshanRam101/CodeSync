@@ -1,4 +1,4 @@
-import { DEFAULT_WS_URL } from "@codesync/shared";
+import { DEFAULT_EXCLUSIONS, DEFAULT_WS_URL } from "@codesync/shared";
 import * as vscode from "vscode";
 
 export function getServerUrl(): string {
@@ -7,6 +7,12 @@ export function getServerUrl(): string {
     .get<string>("serverUrl");
   const url = (value && value.trim()) || DEFAULT_WS_URL;
   return url.replace(/\/+$/, "");
+}
+
+export function getExcludePatterns(): string[] {
+  const extra =
+    vscode.workspace.getConfiguration("codesync").get<string[]>("exclude") ?? [];
+  return [...new Set([...DEFAULT_EXCLUSIONS, ...extra])];
 }
 
 export function getConfiguredDisplayName(): string {

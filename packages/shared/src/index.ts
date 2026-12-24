@@ -46,6 +46,49 @@ export {
 } from "./ids.js";
 
 export {
+  isPathPrefix,
+  joinRelative,
+  matchExclude,
+  normalizeRelativePath,
+  parentPath,
+  replacePathPrefix
+} from "./paths.js";
+
+export {
+  CONTENTS_MAP,
+  DEFAULT_EXCLUSIONS,
+  ENTRIES_MAP,
+  MAX_FILE_BYTES,
+  META_MAP,
+  PROJECT_ORIGIN,
+  SESSION_KIND_FILE,
+  SESSION_KIND_PROJECT,
+  TEXT_EXTENSIONS,
+  conflictingPathIds,
+  deleteEntry,
+  ensureFileText,
+  ensureProjectDoc,
+  findEntryById,
+  findEntryByPath,
+  generateFileId,
+  getFileText,
+  importLocalTree,
+  isTextPath,
+  listEntries,
+  looksBinary,
+  projectPreview,
+  renameEntry,
+  sessionKind,
+  uniqueEntriesByPath,
+  upsertDir,
+  upsertFile,
+  type EntryKind,
+  type LocalFileSeed,
+  type ProjectEntry,
+  type SessionKind
+} from "./project.js";
+
+export {
   applyContentChangesToYText,
   isLocalOrigin,
   yTextDeltaToReplaces,

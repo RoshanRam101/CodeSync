@@ -22,6 +22,7 @@ export interface CollaboratorAwareness {
   clientId: number;
   user: AwarenessUser;
   selection: { anchor: number; head: number } | null;
+  fileId: string | null;
 }
 
 export function sanitizeDisplayName(value: unknown): string | null {
@@ -134,7 +135,7 @@ export function parseAwarenessState(
   if (!state || typeof state !== "object") {
     return null;
   }
-  const record = state as { user?: unknown; cursor?: unknown };
+  const record = state as { user?: unknown; cursor?: unknown; fileId?: unknown };
   const userRaw = record.user;
   if (!userRaw || typeof userRaw !== "object") {
     return null;
@@ -150,8 +151,16 @@ export function parseAwarenessState(
   return {
     clientId,
     user: { name, color },
-    selection
+    selection,
+    fileId: sanitizeFileId(record.fileId)
   };
+}
+
+function sanitizeFileId(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  return /^f-[a-f0-9]{12}$/.test(value) ? value : null;
 }
 
 export function listCollaborators(
@@ -179,14 +188,16 @@ export function listCollaborators(
 export function buildLocalAwarenessState(
   name: string,
   color: string,
-  cursor: EncodedCursor | null
-): { user: AwarenessUser; cursor: EncodedCursor | null } {
+  cursor: EncodedCursor | null,
+  fileId?: string | null
+): { user: AwarenessUser; cursor: EncodedCursor | null; fileId: string | null } {
   const sanitizedName = sanitizeDisplayName(name) ?? "Developer";
   const sanitizedColor =
     sanitizeColor(color) ?? colorForCollaborator(sanitizedName, 0);
   return {
     user: { name: sanitizedName, color: sanitizedColor },
-    cursor
+    cursor,
+    fileId: sanitizeFileId(fileId ?? null)
   };
 }
 
@@ -200,9 +211,10 @@ export function publishLocalAwareness(
   },
   name: string,
   color: string,
-  cursor: EncodedCursor | null
+  cursor: EncodedCursor | null,
+  fileId?: string | null
 ): void {
-  awareness.setLocalState(buildLocalAwarenessState(name, color, cursor));
+  awareness.setLocalState(buildLocalAwarenessState(name, color, cursor, fileId));
 }
 
 function toByteArray(value: unknown): Uint8Array | null {

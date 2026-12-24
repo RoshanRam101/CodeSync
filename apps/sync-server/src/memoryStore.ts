@@ -12,7 +12,8 @@ export class MemoryDocumentStore implements DocumentStore {
   async save(
     sessionId: string,
     state: Uint8Array,
-    _contentPreview: string
+    _contentPreview: string,
+    _kind?: "file" | "project"
   ): Promise<void> {
     this.snapshots.set(sessionId, Uint8Array.from(state));
   }

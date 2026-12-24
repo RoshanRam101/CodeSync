@@ -3,6 +3,8 @@ import {
   MESSAGE_AWARENESS,
   MESSAGE_QUERY_AWARENESS,
   MESSAGE_SYNC,
+  projectPreview,
+  sessionKind,
   YTEXT_FIELD
 } from "@codesync/shared";
 import * as decoding from "lib0/decoding";
@@ -20,6 +22,7 @@ export interface RoomStats {
   name: string;
   connections: number;
   documentLength: number;
+  kind: "file" | "project";
 }
 
 interface PendingBroadcast {
@@ -75,7 +78,8 @@ export class CollaborationRoom {
     return {
       name: this.name,
       connections: this.connectionCount,
-      documentLength: this.doc.getText(YTEXT_FIELD).length
+      documentLength: this.doc.getText(YTEXT_FIELD).length,
+      kind: sessionKind(this.doc)
     };
   }
 
@@ -149,7 +153,8 @@ export class CollaborationRoom {
       await this.store.save(
         this.name,
         snapshot,
-        this.doc.getText(YTEXT_FIELD).toString()
+        projectPreview(this.doc),
+        sessionKind(this.doc)
       );
       for (const item of batch) {
         this.broadcast(encodeSyncUpdate(item.update), item.origin);

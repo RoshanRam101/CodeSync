@@ -1,7 +1,5 @@
-import { execFile } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import {
   colorForCollaborator,
   encodeCursor,
@@ -20,13 +18,13 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import {
   connectClient,
+  ensureTestPostgres,
   waitFor,
   waitForSync,
   waitForText,
   type TestClient
 } from "./helpers.js";
 
-const execFileAsync = promisify(execFile);
 const repoRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   ".."
@@ -78,7 +76,7 @@ describe("PostgreSQL persistence", () => {
   const clients: TestClient[] = [];
 
   beforeAll(async () => {
-    await startDockerPostgres();
+    await ensureTestPostgres(TEST_DATABASE_URL, repoRoot);
     store = await PostgresDocumentStore.connect(TEST_DATABASE_URL);
   }, 60_000);
 
@@ -393,27 +391,3 @@ describe("PostgreSQL persistence", () => {
     await delayed.close();
   });
 });
-
-async function startDockerPostgres(): Promise<void> {
-  try {
-    await execFileAsync("docker", ["compose", "up", "-d", "postgres"], {
-      cwd: repoRoot
-    });
-  } catch (error) {
-    throw new Error(
-      `Could not start PostgreSQL with Docker Compose. ${error instanceof Error ? error.message : String(error)}`
-    );
-  }
-
-  const started = Date.now();
-  while (Date.now() - started < 45_000) {
-    try {
-      const probe = await PostgresDocumentStore.connect(TEST_DATABASE_URL);
-      await probe.close();
-      return;
-    } catch {
-      await new Promise((resolve) => setTimeout(resolve, 500));
-    }
-  }
-  throw new Error("PostgreSQL did not become ready in time");
-}

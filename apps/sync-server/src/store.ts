@@ -4,7 +4,8 @@ export interface DocumentStore {
   save(
     sessionId: string,
     state: Uint8Array,
-    contentPreview: string
+    contentPreview: string,
+    kind?: "file" | "project"
   ): Promise<void>;
   ping(): Promise<void>;
   close(): Promise<void>;

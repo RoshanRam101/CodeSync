@@ -32,6 +32,22 @@
       {
         "command": "codesync.copySessionId",
         "title": "CodeSync: Copy Session ID"
+      },
+      {
+        "command": "codesync.startProjectSession",
+        "title": "CodeSync: Start Project Collaboration"
+      },
+      {
+        "command": "codesync.joinProjectSession",
+        "title": "CodeSync: Join Project Collaboration"
+      },
+      {
+        "command": "codesync.leaveProjectSession",
+        "title": "CodeSync: Leave Project Collaboration"
+      },
+      {
+        "command": "codesync.copyProjectSessionId",
+        "title": "CodeSync: Copy Project Session ID"
       }
     ],
     "viewsContainers": {
@@ -54,7 +70,7 @@
     "viewsWelcome": [
       {
         "view": "codesync.collaborators",
-        "contents": "Start or join a CodeSync session to see who is editing.\n[Start Session](command:codesync.startSession)\n[Join Session](command:codesync.joinSession)"
+        "contents": "Start or join a CodeSync session to see who is editing.\n[Start File Session](command:codesync.startSession)\n[Join File Session](command:codesync.joinSession)\n[Start Project Session](command:codesync.startProjectSession)\n[Join Project Session](command:codesync.joinProjectSession)"
       }
     ],
     "configuration": {
@@ -69,6 +85,14 @@
           "type": "string",
           "default": "",
           "description": "Name shown to collaborators. If empty, CodeSync prompts when you join a session."
+        },
+        "codesync.exclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Additional glob-style paths to keep out of project collaboration. Merged with defaults such as node_modules, .git, .env, dist, and build outputs."
         }
       }
     }

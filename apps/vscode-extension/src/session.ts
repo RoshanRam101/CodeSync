@@ -1,32 +1,59 @@
 import {
-  YTEXT_FIELD,
+  SESSION_KIND_PROJECT,
   generateSessionId,
   isValidSessionId,
   normalizeSessionId,
-  roomNameForSession
+  roomNameForSession,
+  sessionKind,
+  YTEXT_FIELD
 } from "@codesync/shared";
 import * as vscode from "vscode";
 import WebSocket from "ws";
 import { WebsocketProvider } from "y-websocket";
 import * as Y from "yjs";
 import { CollaboratorsView } from "./collaboratorsView.js";
-import { getConfiguredDisplayName, getServerUrl, resolveDisplayName } from "./config.js";
+import {
+  getConfiguredDisplayName,
+  getExcludePatterns,
+  getServerUrl,
+  resolveDisplayName
+} from "./config.js";
 import { DocumentBinding } from "./documentBinding.js";
 import { PresenceController } from "./presence.js";
+import {
+  collectWorkspaceSeeds,
+  formatSharePreview,
+  ProjectWorkspace,
+  workspaceHasUserFiles
+} from "./projectWorkspace.js";
 import { StatusBarController, type ConnectionStatus } from "./statusBar.js";
 
-interface ActiveSession {
+interface BaseSession {
   sessionId: string;
   serverUrl: string;
   displayName: string;
-  documentUri: vscode.Uri;
   ydoc: Y.Doc;
   provider: WebsocketProvider;
-  binding: DocumentBinding;
   presence: PresenceController;
   syncedOnce: boolean;
   connection: ConnectionStatus;
 }
+
+interface FileSession extends BaseSession {
+  mode: "file";
+  documentUri: vscode.Uri;
+  binding: DocumentBinding;
+  project?: undefined;
+}
+
+interface ProjectSession extends BaseSession {
+  mode: "project";
+  documentUri?: undefined;
+  binding?: undefined;
+  project: ProjectWorkspace;
+}
+
+type ActiveSession = FileSession | ProjectSession;
 
 export class SessionController implements vscode.Disposable {
   private session: ActiveSession | undefined;
@@ -53,10 +80,10 @@ export class SessionController implements vscode.Disposable {
         }
       }),
       vscode.workspace.onDidCloseTextDocument((document) => {
-        if (
-          !this.session ||
-          document.uri.toString() !== this.session.documentUri.toString()
-        ) {
+        if (!this.session || this.session.mode !== "file") {
+          return;
+        }
+        if (document.uri.toString() !== this.session.documentUri.toString()) {
           return;
         }
         const stillOpen = vscode.workspace.textDocuments.some(
@@ -96,22 +123,14 @@ export class SessionController implements vscode.Disposable {
     }
 
     const sessionId = generateSessionId();
-    await this.connect({
+    await this.connectFile({
       sessionId,
       editor,
       displayName,
       seedIfEmpty: true
     });
 
-    await vscode.env.clipboard.writeText(sessionId);
-    const copyAgain = "Copy Session ID";
-    const choice = await vscode.window.showInformationMessage(
-      `CodeSync session ${sessionId} started. The ID is on your clipboard — share it with collaborators.`,
-      copyAgain
-    );
-    if (choice === copyAgain) {
-      await vscode.env.clipboard.writeText(sessionId);
-    }
+    await this.announceSession(sessionId, "file");
   }
 
   async join(): Promise<void> {
@@ -127,12 +146,7 @@ export class SessionController implements vscode.Disposable {
       return;
     }
 
-    const sessionId = await vscode.window.showInputBox({
-      prompt: "Enter the CodeSync session ID",
-      ignoreFocusOut: true,
-      validateInput: (value) =>
-        isValidSessionId(value) ? undefined : "Use 3–64 letters, numbers, _ or -"
-    });
+    const sessionId = await this.promptSessionId();
     if (!sessionId) {
       return;
     }
@@ -151,11 +165,90 @@ export class SessionController implements vscode.Disposable {
       return;
     }
 
-    await this.connect({
-      sessionId: normalizeSessionId(sessionId),
+    await this.connectFile({
+      sessionId,
       editor,
       displayName,
       seedIfEmpty: true
+    });
+  }
+
+  async startProject(): Promise<void> {
+    const root = vscode.workspace.workspaceFolders?.[0]?.uri;
+    if (!root) {
+      await vscode.window.showErrorMessage(
+        "Open a project folder before starting CodeSync project collaboration."
+      );
+      return;
+    }
+
+    if (!(await this.confirmLeaveExisting())) {
+      return;
+    }
+
+    const displayName = await resolveDisplayName(this.context);
+    if (!displayName) {
+      return;
+    }
+
+    const exclusions = getExcludePatterns();
+    const seeds = await collectWorkspaceSeeds(root, exclusions);
+    const preview = formatSharePreview(seeds);
+    const proceed = await vscode.window.showWarningMessage(
+      `Share this workspace as a CodeSync project? Collaborators will receive the folder tree and text files below. Secrets, .git, node_modules, binaries, and files over 512 KB are excluded.\n\n${preview}`,
+      { modal: true },
+      "Start project session"
+    );
+    if (proceed !== "Start project session") {
+      return;
+    }
+
+    const sessionId = generateSessionId();
+    await this.connectProject({
+      sessionId,
+      root,
+      displayName,
+      seed: true
+    });
+    await this.announceSession(sessionId, "project");
+  }
+
+  async joinProject(): Promise<void> {
+    if (!(await this.confirmLeaveExisting())) {
+      return;
+    }
+
+    const sessionId = await this.promptSessionId("Enter the CodeSync project session ID");
+    if (!sessionId) {
+      return;
+    }
+
+    const displayName = await resolveDisplayName(this.context);
+    if (!displayName) {
+      return;
+    }
+
+    const root = await this.pickProjectDestination();
+    if (!root) {
+      return;
+    }
+
+    if (await workspaceHasUserFiles(root)) {
+      const proceed = await vscode.window.showWarningMessage(
+        "This folder already contains files. Matching shared paths will be replaced with the current project snapshot. Unrelated local files will not be deleted. Continue?",
+        { modal: true },
+        "Join and replace matching files"
+      );
+      if (proceed !== "Join and replace matching files") {
+        return;
+      }
+    }
+
+    await this.connectProject({
+      sessionId,
+      root,
+      displayName,
+      seed: false
     });
   }
 
@@ -172,6 +265,26 @@ export class SessionController implements vscode.Disposable {
     );
   }
 
+  async copyProjectSessionId(): Promise<void> {
+    if (!this.session || this.session.mode !== "project") {
+      await vscode.window.showInformationMessage(
+        "No active CodeSync project session. Start or join project collaboration first."
+      );
+      return;
+    }
+    await this.copySessionId();
+  }
+
+  async leaveProject(): Promise<void> {
+    if (!this.session || this.session.mode !== "project") {
+      await vscode.window.showInformationMessage(
+        "No active CodeSync project session."
+      );
+      return;
+    }
+    await this.leave();
+  }
+
   async leave(reason?: string): Promise<void> {
     const current = this.session;
     this.session = undefined;
@@ -182,7 +295,8 @@ export class SessionController implements vscode.Disposable {
     }
 
     current.presence.dispose();
-    current.binding.dispose();
+    current.project?.dispose();
+    current.binding?.dispose();
     current.provider.destroy();
     current.ydoc.destroy();
     this.collaboratorsView.reset();
@@ -217,7 +331,63 @@ export class SessionController implements vscode.Disposable {
     return true;
   }
 
-  private async connect(options: {
+  private async promptSessionId(
+    prompt = "Enter the CodeSync session ID"
+  ): Promise<string | undefined> {
+    const sessionId = await vscode.window.showInputBox({
+      prompt,
+      ignoreFocusOut: true,
+      validateInput: (value) =>
+        isValidSessionId(value) ? undefined : "Use 3–64 letters, numbers, _ or -"
+    });
+    return sessionId ? normalizeSessionId(sessionId) : undefined;
+  }
+
+  private async pickProjectDestination(): Promise<vscode.Uri | undefined> {
+    const current = vscode.workspace.workspaceFolders?.[0]?.uri;
+    if (current) {
+      const choice = await vscode.window.showInformationMessage(
+        `Join the shared project into ${current.fsPath}?`,
+        { modal: true },
+        "Use this folder",
+        "Choose another folder"
+      );
+      if (choice === "Use this folder") {
+        return current;
+      }
+      if (choice !== "Choose another folder") {
+        return undefined;
+      }
+    }
+
+    const picked = await vscode.window.showOpenDialog({
+      canSelectFiles: false,
+      canSelectFolders: true,
+      canSelectMany: false,
+      openLabel: "Join project here",
+      defaultUri: current
+    });
+    return picked?.[0];
+  }
+
+  private async announceSession(
+    sessionId: string,
+    kind: "file" | "project"
+  ): Promise<void> {
+    await vscode.env.clipboard.writeText(sessionId);
+    const copyAgain =
+      kind === "project" ? "Copy Project Session ID" : "Copy Session ID";
+    const label =
+      kind === "project"
+        ? `CodeSync project session ${sessionId} started. The ID is on your clipboard — share it with collaborators.`
+        : `CodeSync session ${sessionId} started. The ID is on your clipboard — share it with collaborators.`;
+    const choice = await vscode.window.showInformationMessage(label, copyAgain);
+    if (choice === copyAgain) {
+      await vscode.env.clipboard.writeText(sessionId);
+    }
+  }
+
+  private async connectFile(options: {
     sessionId: string;
     editor: vscode.TextEditor;
     displayName: string;
@@ -228,10 +398,6 @@ export class SessionController implements vscode.Disposable {
     const ydoc = new Y.Doc();
     const ytext = ydoc.getText(YTEXT_FIELD);
     const binding = new DocumentBinding(options.editor.document.uri, ydoc, ytext);
-    // The Y.Doc lives until leave(). A dropped WebSocket does not destroy it,
-    // so local edits made while disconnected remain CRDT operations and merge
-    // on reconnect. Leave + rejoin is a new Y.Doc; stale file text then yields
-    // to persisted shared state instead of being merged.
 
     this.statusBar.setState({
       status: "connecting",
@@ -239,11 +405,7 @@ export class SessionController implements vscode.Disposable {
       message: `Connecting to ${serverUrl}`
     });
 
-    const provider = new WebsocketProvider(serverUrl, roomName, ydoc, {
-      WebSocketPolyfill: WebSocket as unknown as typeof globalThis.WebSocket,
-      disableBc: true
-    });
-
+    const provider = this.createProvider(serverUrl, roomName, ydoc);
     const presence = new PresenceController(
       options.editor.document.uri,
       ydoc,
@@ -253,7 +415,8 @@ export class SessionController implements vscode.Disposable {
       () => this.refreshPresenceUi()
     );
 
-    this.session = {
+    const session: FileSession = {
+      mode: "file",
       sessionId: options.sessionId,
       serverUrl,
       displayName: options.displayName,
@@ -265,11 +428,112 @@ export class SessionController implements vscode.Disposable {
       syncedOnce: false,
       connection: "connecting"
     };
-
+    this.session = session;
     this.refreshPresenceUi();
+    this.bindProviderStatus(session, serverUrl);
 
-    provider.on("status", (event: { status: string }) => {
+    try {
+      await waitForProviderSync(provider, 10_000);
+      if (sessionKind(ydoc) === SESSION_KIND_PROJECT) {
+        throw new Error(
+          "That ID is a project session. Use CodeSync: Join Project Collaboration instead."
+        );
+      }
+      if (options.seedIfEmpty) {
+        await binding.afterInitialSync();
+      }
       if (!this.session || this.session.provider !== provider) {
+        return;
+      }
+      this.markConnected(session, serverUrl);
+    } catch (error) {
+      this.failConnect(session, options.sessionId, serverUrl, error);
+    }
+  }
+
+  private async connectProject(options: {
+    sessionId: string;
+    root: vscode.Uri;
+    displayName: string;
+    seed: boolean;
+  }): Promise<void> {
+    const serverUrl = getServerUrl();
+    const roomName = roomNameForSession(options.sessionId);
+    const ydoc = new Y.Doc();
+
+    this.statusBar.setState({
+      status: "connecting",
+      sessionId: options.sessionId,
+      message: `Connecting to ${serverUrl}`
+    });
+
+    const provider = this.createProvider(serverUrl, roomName, ydoc);
+    const presence = new PresenceController(
+      undefined,
+      ydoc,
+      undefined,
+      provider.awareness,
+      options.displayName,
+      () => this.refreshPresenceUi()
+    );
+    const project = new ProjectWorkspace(
+      options.root,
+      ydoc,
+      presence,
+      getExcludePatterns()
+    );
+
+    const session: ProjectSession = {
+      mode: "project",
+      sessionId: options.sessionId,
+      serverUrl,
+      displayName: options.displayName,
+      ydoc,
+      provider,
+      presence,
+      project,
+      syncedOnce: false,
+      connection: "connecting"
+    };
+    this.session = session;
+    this.refreshPresenceUi();
+    this.bindProviderStatus(session, serverUrl);
+
+    try {
+      await waitForProviderSync(provider, 15_000);
+      if (!options.seed && sessionKind(ydoc) !== SESSION_KIND_PROJECT) {
+        throw new Error(
+          "That ID is a single-file session. Use CodeSync: Join Collaboration Session with the file open."
+        );
+      }
+      if (options.seed) {
+        await project.seedFromDisk();
+      } else {
+        await project.materializeFromShared();
+      }
+      if (!this.session || this.session.provider !== provider) {
+        return;
+      }
+      this.markConnected(session, serverUrl);
+    } catch (error) {
+      this.failConnect(session, options.sessionId, serverUrl, error);
+    }
+  }
+
+  private createProvider(
+    serverUrl: string,
+    roomName: string,
+    ydoc: Y.Doc
+  ): WebsocketProvider {
+    return new WebsocketProvider(serverUrl, roomName, ydoc, {
+      WebSocketPolyfill: WebSocket as unknown as typeof globalThis.WebSocket,
+      disableBc: true
+    });
+  }
+
+  private bindProviderStatus(session: ActiveSession, serverUrl: string): void {
+    session.provider.on("status", (event: { status: string }) => {
+      if (!this.session || this.session.provider !== session.provider) {
         return;
       }
       if (event.status === "connected") {
@@ -277,7 +541,7 @@ export class SessionController implements vscode.Disposable {
         this.session.presence.setConnection("connected");
         this.statusBar.setState({
           status: "connected",
-          sessionId: options.sessionId,
+          sessionId: session.sessionId,
           message: `Connected to ${serverUrl} as ${this.session.displayName}`
         });
         this.refreshPresenceUi();
@@ -287,7 +551,7 @@ export class SessionController implements vscode.Disposable {
         this.session.presence.setConnection("reconnecting");
         this.statusBar.setState({
           status: this.session.connection,
-          sessionId: options.sessionId,
+          sessionId: session.sessionId,
           message: reconnecting
             ? "Reconnecting — waiting for the server"
             : "Disconnected — retrying"
@@ -295,40 +559,43 @@ export class SessionController implements vscode.Disposable {
         this.refreshPresenceUi();
       }
     });
+  }
 
-    try {
-      await waitForProviderSync(provider, 10_000);
-      if (options.seedIfEmpty) {
-        await binding.afterInitialSync();
-      }
-      if (!this.session || this.session.provider !== provider) {
-        return;
-      }
-      this.session.syncedOnce = true;
-      this.session.connection = "connected";
-      this.session.presence.setConnection("connected");
-      this.statusBar.setState({
-        status: "connected",
-        sessionId: options.sessionId,
-        message: `Connected to ${serverUrl} as ${this.session.displayName}`
-      });
-      this.refreshPresenceUi();
-    } catch (error) {
-      presence.dispose();
-      binding.dispose();
-      provider.destroy();
-      ydoc.destroy();
+  private markConnected(session: ActiveSession, serverUrl: string): void {
+    session.syncedOnce = true;
+    session.connection = "connected";
+    session.presence.setConnection("connected");
+    this.statusBar.setState({
+      status: "connected",
+      sessionId: session.sessionId,
+      message: `Connected to ${serverUrl} as ${session.displayName}`
+    });
+    this.refreshPresenceUi();
+  }
+
+  private failConnect(
+    session: ActiveSession,
+    sessionId: string,
+    serverUrl: string,
+    error: unknown
+  ): void {
+    if (this.session?.provider === session.provider) {
       this.session = undefined;
-      this.collaboratorsView.reset();
-      this.statusBar.setState({
-        status: "error",
-        sessionId: options.sessionId,
-        message: errorMessage(error)
-      });
-      await vscode.window.showErrorMessage(
-        `CodeSync could not sync with ${serverUrl}. Is the server running? ${errorMessage(error)}`
-      );
     }
+    session.presence.dispose();
+    session.project?.dispose();
+    session.binding?.dispose();
+    session.provider.destroy();
+    session.ydoc.destroy();
+    this.collaboratorsView.reset();
+    this.statusBar.setState({
+      status: "error",
+      sessionId,
+      message: errorMessage(error)
+    });
+    void vscode.window.showErrorMessage(
+      `CodeSync could not sync with ${serverUrl}. Is the server running? ${errorMessage(error)}`
+    );
   }
 
   private refreshPresenceUi(): void {

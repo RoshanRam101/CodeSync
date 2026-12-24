@@ -1,0 +1,6 @@
+{
+  "name": "codesync-sample-project",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Join a CodeSync project session to receive the shared tree"
+}

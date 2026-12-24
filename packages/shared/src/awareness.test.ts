@@ -52,6 +52,13 @@ describe("awareness sanitization", () => {
     const state = buildLocalAwarenessState("  Roshan\n", "#2563EB", null);
     expect(state.user).toEqual({ name: "Roshan", color: "#2563eb" });
     expect(state.cursor).toBeNull();
+    expect(state.fileId).toBeNull();
+    expect(
+      buildLocalAwarenessState("Bob", "#059669", null, "f-aaaaaaaaaaaa").fileId
+    ).toBe("f-aaaaaaaaaaaa");
+    expect(
+      buildLocalAwarenessState("Bob", "#059669", null, "../secret").fileId
+    ).toBeNull();
   });
 
   it("publishes a full local state even if previous state was null", () => {
@@ -68,7 +75,8 @@ describe("awareness sanitization", () => {
     );
     expect(state).toEqual({
       user: { name: "Roshan", color: "#2563eb" },
-      cursor: null
+      cursor: null,
+      fileId: null
     });
   });
 });

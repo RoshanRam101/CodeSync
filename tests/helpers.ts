@@ -1,7 +1,12 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { YTEXT_FIELD } from "@codesync/shared";
+import { PostgresDocumentStore } from "@codesync/sync-server";
 import WebSocket from "ws";
 import { WebsocketProvider } from "y-websocket";
 import * as Y from "yjs";
+
+const execFileAsync = promisify(execFile);
 
 export interface TestClient {
   ydoc: Y.Doc;
@@ -103,4 +108,29 @@ export async function waitForText(
     timeoutMs,
     `Timed out waiting for text ${JSON.stringify(expected)}. Last value: ${JSON.stringify(ytext.toString())}`
   );
+}
+
+export async function ensureTestPostgres(
+  databaseUrl: string,
+  repoRoot: string
+): Promise<void> {
+  try {
+    await execFileAsync("docker", ["compose", "up", "-d", "postgres"], {
+      cwd: repoRoot
+    });
+  } catch {
+    // Container may already exist from a previous run or a parallel suite.
+  }
+
+  const started = Date.now();
+  while (Date.now() - started < 45_000) {
+    try {
+      const probe = await PostgresDocumentStore.connect(databaseUrl);
+      await probe.close();
+      return;
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+  }
+  throw new Error("PostgreSQL did not become ready in time");
 }

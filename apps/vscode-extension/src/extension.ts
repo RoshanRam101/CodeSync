@@ -27,6 +27,18 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
     vscode.commands.registerCommand("codesync.copySessionId", () =>
       sessions.copySessionId()
+    ),
+    vscode.commands.registerCommand("codesync.startProjectSession", () =>
+      sessions.startProject()
+    ),
+    vscode.commands.registerCommand("codesync.joinProjectSession", () =>
+      sessions.joinProject()
+    ),
+    vscode.commands.registerCommand("codesync.leaveProjectSession", () =>
+      sessions.leaveProject()
+    ),
+    vscode.commands.registerCommand("codesync.copyProjectSessionId", () =>
+      sessions.copyProjectSessionId()
     )
   );
 }

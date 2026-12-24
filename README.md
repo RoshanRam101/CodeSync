@@ -280,10 +280,10 @@ While a device is offline, its local files cannot be updated remotely. CodeSync 
 - [x] Display live connection and synchronization status
 
 ### Phase 5 — Project-Wide Synchronization
-- [ ] Support multiple shared files
-- [ ] Synchronize file creation, deletion, and renaming
-- [ ] Handle local filesystem changes
-- [ ] Resolve offline synchronization edge cases
+- [x] Support multiple shared files
+- [x] Synchronize file creation, deletion, and renaming
+- [x] Handle local filesystem changes
+- [x] Resolve offline synchronization edge cases (documented limits)
 
 ### Phase 6 — Protected Editing
 - [ ] Implement temporary line and range locks
@@ -304,21 +304,22 @@ While a device is offline, its local files cannot be updated remotely. CodeSync 
 
 ## Project Status
 
-**Status: Milestone 3 complete (live cursors, selections, and presence)**
+**Status: Milestone 4 complete (multi-file and multi-folder project collaboration)**
 
-The repository now contains a durable local prototype with collaborator awareness:
+The repository now contains a durable local prototype with collaborator awareness and project sessions:
 
 - TypeScript monorepo with a VS Code extension, Yjs WebSocket server, and shared libraries
-- Real-time collaborative editing of one selected file
+- Real-time collaborative editing of one selected file **or** an entire workspace
 - Concurrent inserts/deletes that converge via Yjs CRDTs
 - Host-independent sessions backed by PostgreSQL
-- Server restart recovery from persisted Yjs binary state
-- Named collaborators, remote carets, and selection highlights
+- Server restart recovery of single-file documents and whole project trees
+- Named collaborators, remote carets, and file-scoped selection highlights
 - Status bar and Collaborators view for connection and presence
 - Offline Yjs edits that merge on reconnect while a session stays open
-- Automated protocol, persistence, and awareness tests
+- Shared file and folder create / rename / move / delete
+- Automated protocol, persistence, awareness, and project tests
 
-Not in Milestone 3: multi-file workspaces, protected editing, authentication, or cloud hosting.
+Not in Milestone 4: protected editing, authentication, cloud hosting, browser IDE, Git, or version history.
 
 ---
 
@@ -332,7 +333,7 @@ CodeSync/
 │       ├── migrations/     # PostgreSQL schema
 │       └── src/            # rooms, stores, CLI
 ├── packages/
-│   └── shared/             # Protocol constants, IDs, Yjs text helpers
+│   └── shared/             # Protocol constants, IDs, Yjs text helpers, project model
 ├── tests/                  # Protocol and PostgreSQL integration tests
 ├── fixtures/               # Sample workspaces for two Extension Hosts
 ├── docker-compose.yml      # Local PostgreSQL 16
@@ -385,7 +386,8 @@ Each session ID is the primary key of a `sessions` row:
 | --- | --- | --- |
 | `session_id` | `TEXT PRIMARY KEY` | Shared document identity (`cs-…`) |
 | `yjs_state` | `BYTEA NOT NULL` | `Y.encodeStateAsUpdate()` snapshot — source of truth |
-| `content_preview` | `TEXT` | Derived UTF-8 text for debugging only |
+| `content_preview` | `TEXT` | Derived UTF-8 text (file) or path listing (project) for debugging only |
+| `session_kind` | `TEXT` | `file` or `project` (migration `002_session_kind.sql`) |
 | `updated_at` | `TIMESTAMPTZ` | Last successful persist |
 
 **Why snapshots instead of an append-only update log?** A full Yjs update snapshot reconstructs the exact `Y.Doc`, including CRDT metadata, with a single `Y.applyUpdate` on restore. It avoids log-compaction machinery at this scale (one document per session, local development). The cost is writing the whole document on each persist. An update log would be a better fit later for very large documents or high-frequency history; it is not required for Milestone 2 reliability.
@@ -515,7 +517,7 @@ Cursor and Grok Build **cannot** run two Extension Development Host debug sessio
 
 Do **not** start **Extension Host A (single, debugger)** and **Extension Host B (single, debugger)** together. Those configs are only for debugging one client at a time.
 
-Fixture workspaces pre-set `codesync.displayName` to Roshan / Bob and `codesync.serverUrl` to `ws://127.0.0.1:1234`.
+Fixture workspaces pre-set `codesync.displayName` to Roshan / Bob and `codesync.serverUrl` to `ws://127.0.0.1:1234`. They also include a small `src/` tree for project-session checks.
 
 ### Server restart recovery (manual)
 
@@ -566,16 +568,115 @@ Restarting only the Node server must not wipe sessions. Restarting the Postgres 
 
 | Command | Purpose |
 | --- | --- |
-| `CodeSync: Start Collaboration Session` | Create a session ID and share the current file |
-| `CodeSync: Join Collaboration Session` | Join an existing session with the current file |
-| `CodeSync: Leave Collaboration Session` | Disconnect this editor |
+| `CodeSync: Start Collaboration Session` | Create a session ID and share the **current file** |
+| `CodeSync: Join Collaboration Session` | Join an existing **file** session with the current file |
+| `CodeSync: Leave Collaboration Session` | Disconnect this editor (file or project) |
 | `CodeSync: Copy Session ID` | Copy the active session ID |
+| `CodeSync: Start Project Collaboration` | Share the **opened workspace folder** |
+| `CodeSync: Join Project Collaboration` | Join a project session into a chosen local folder |
+| `CodeSync: Leave Project Collaboration` | Leave an active project session |
+| `CodeSync: Copy Project Session ID` | Copy the active **project** session ID |
 
 ---
 
-## Known Limitations (Milestone 3)
+## Milestone 4 Architecture
 
-- One shared document per session. Project-wide file trees are Milestone 4.
+```text
+VS Code A (workspace)  --one Y.Doc-->  Sync Server  --BYTEA snapshot-->  PostgreSQL
+        |                                 |
+        |  meta.kind = "project"          +-- restore whole Y.Doc before clients
+        |  entries: fileId → {path, kind}
+        |  contents: fileId → Y.Text
+        v
+VS Code B reconstructs relative paths into its own folder
+```
+
+### Single-file vs project sessions
+
+| | File session | Project session |
+| --- | --- | --- |
+| Commands | Start / Join Collaboration Session | Start / Join Project Collaboration |
+| Identity | Session ID `cs-…` | Same ID format; `meta.kind = "project"` |
+| Shared state | `Y.Text("content")` | One `Y.Doc` with a manifest plus per-file `Y.Text` |
+| Persistence | One BYTEA snapshot | The **same** BYTEA snapshot of that `Y.Doc` |
+| Leave on editor close | Yes | No — the workspace session stays open |
+| Cursors | One document | Scoped by `fileId` so Bob’s caret is not drawn in the wrong file |
+
+Both modes keep the existing WebSocket room, persist-then-broadcast path, and ephemeral awareness. Project mode does **not** add another service.
+
+### Why one Y.Doc
+
+A single document keeps restore atomic: PostgreSQL already stores `Y.encodeStateAsUpdate()`. Splitting files into many Y.Docs would need extra coordination to restore a consistent tree. At this scale (local workspaces, excluded vendor trees, 512 KB text cap) one document is the simpler reliable design.
+
+**File identity is not the path.** Each file and folder gets a stable `f-` id. Rename and move update the path metadata. Concurrent creates at the same path keep the lexicographically smallest id as the occupant; extra ids are conflicts, not silent overwrites. A rename onto an occupied path fails with `occupied` rather than deleting the other file.
+
+### Initial sharing
+
+Starting a project session scans the current workspace folder, shows a preview of text files that will be shared, and requires confirmation. Defaults exclude `node_modules`, `.git`, `.env` / `.env.*`, build outputs, `.DS_Store`, and similar. Extra patterns go in `codesync.exclude`. Binary files (NUL in the first 8 KB, or a non-text extension) and files over 512 KB are listed as omitted: they occupy a manifest row so the path is visible, but they are not CRDT-merged.
+
+Joining never silently overwrites a folder. If the destination already has files, CodeSync asks for confirmation. Matching shared paths are replaced with the current snapshot. **Unrelated local files are not deleted.**
+
+Late joiners receive the current Yjs state after the handshake. Stale local copies of shared paths yield to the shared snapshot. Absolute paths are never used as identity; only workspace-relative POSIX paths are stored, and `../` traversal is rejected.
+
+### File and folder synchronization
+
+Local `vscode.workspace` file events (create, delete, rename) update the shared manifest. Remote manifest changes are applied with `vscode.workspace.fs`. A short apply window ignores echo events so a remote write does not bounce back as a new local operation.
+
+Conflict policy:
+
+- **Same-file text:** Yjs merge. Not last-write-wins.
+- **Two files created at the same path:** smallest `fileId` is the occupant; the other id remains in the map for inspection (`conflictingPathIds`) rather than deleting user data blindly.
+- **Rename onto an occupied path:** rejected. The user is warned. The occupant is left in place.
+- **Folder rename/move:** descendant paths are rewritten from the same ids.
+- **Folder delete:** removes the folder and its descendants from the shared tree only.
+
+If a destructive operation is ambiguous, CodeSync prefers reporting the conflict over deleting unrelated local files.
+
+### Presence across multiple files
+
+Awareness stays ephemeral (not persisted). Each client publishes `fileId` for the active editor. Remote carets render only when that id matches the file you have focused. Switching tabs updates awareness. The Collaborators view still lists everyone in the **project**, not only the current file.
+
+### Offline and reconnection
+
+| Case | Behavior |
+| --- | --- |
+| WebSocket drop, project session still open | Local `Y.Doc` kept. Text edits, and FS ops that go through that doc, merge on reconnect. |
+| Server restart | Room restored from the project snapshot **before** clients sync. Awareness republished. |
+| Leave, then rejoin | New `Y.Doc`. Shared snapshot wins for matching paths. Local-only files made after Leave are **not** CRDT-merged into the project. |
+| Offline FS while **not** in a session | Not reconciled. Open a project session to share. |
+
+Full offline filesystem three-way merge after Leave is **out of scope** for Milestone 4 because it risks duplicating or deleting trees. Stay in the session (even disconnected) if you need CRDT merge.
+
+### Local testing (project GUI)
+
+Do **not** treat these steps as already passed. Confirm them yourself.
+
+1. `npm run db:up` then `npm run start:server`.
+2. `npm run dev:hosts` — Workspace A (Roshan) and Workspace B (Bob).
+3. In A: Command Palette → **CodeSync: Start Project Collaboration** → confirm the share preview. Copy the ID.
+4. In B: **CodeSync: Join Project Collaboration** → paste the ID → use the Bob folder → confirm the overwrite warning if files already exist.
+5. B should show A's `README.md`, `package.json`, and `src/` tree. `src/main.ts` should match Roshan, not the local “Waiting to join…” stub.
+6. Roshan edits `src/main.ts`. Bob’s file updates without saving.
+7. Bob edits `src/utils.ts`. Roshan sees it.
+8. Both type in `src/main.ts` at once. The buffers converge.
+9. Roshan creates `src/extra.ts`. Bob receives the file.
+10. Bob renames `src/extra.ts`. Roshan sees the rename; the file id is unchanged.
+11. Delete a shared file; the other workspace removes that shared path. Unrelated local files stay.
+12. Switch tabs: a remote cursor in `main.ts` must not appear in `utils.ts`.
+13. Disconnect Bob’s network or reload the window and rejoin; the tree and text catch up.
+14. Restart only the Node server. Join the same project ID. The complete tree is restored.
+
+Single-file commands and `shared.txt` still work for Milestone 1–3 checks.
+
+---
+
+## Known Limitations (Milestone 4)
+
+- Binary files and files larger than 512 KB are not collaboratively merged. They may appear as omitted manifest entries.
+- Empty folders are synced when created during a live session. Git cannot store empty fixture directories, so they are not in `fixtures/`.
+- Symbolic links are skipped and never followed out of the workspace.
+- After **Leave Project Collaboration**, local filesystem edits are not three-way merged back into the shared tree. Rejoin applies the shared snapshot to matching paths.
+- Simultaneous folder operations can leave empty parent directories in the manifest until someone deletes them.
 - Only the primary VS Code selection is published (multi-cursor extras are ignored).
 - Awareness is not durable. A server restart briefly shows no remote collaborators until clients reconnect.
 - Name labels are decoration overlays. They can overlap dense text and are not a separate UI widget.
@@ -583,9 +684,8 @@ Restarting only the Node server must not wipe sessions. Restarting the Postgres 
 - The y-websocket protocol has no durable client ack. Originator-local edits can be lost if the server dies before PostgreSQL commits **and** the client then destroys its `Y.Doc`.
 - After a persist failure, other clients do not receive the update until a later successful save. The in-memory room may be ahead of PostgreSQL until that retry.
 - If PostgreSQL goes down after the server has already started, existing rooms keep serving in-memory state; new persists fail closed (no broadcast). New rooms cannot be restored.
-- Leaving a session and editing the file afterward is not offline CRDT editing. Rejoin applies persisted shared state.
-- If two clients seed an empty room at the exact same instant with different local files, Yjs will merge both inserts (possible duplication). Join sequentially after the first seed for predictable results.
-- Shared text is written into the editor buffer; saving to disk is still a normal VS Code save.
+- If two clients seed an empty **file** room at the exact same instant with different local files, Yjs will merge both inserts (possible duplication). Join sequentially after the first seed for predictable results.
+- Shared text is written into the editor buffer; project materialize also writes files to disk. File-session save-to-disk is still a normal VS Code save.
 - The development server has no authentication. Do not expose it or PostgreSQL on a public network. Compose binds Postgres to localhost:5432 for local use only.
 
 ---

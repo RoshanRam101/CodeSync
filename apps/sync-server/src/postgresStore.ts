@@ -51,16 +51,18 @@ export class PostgresDocumentStore implements DocumentStore {
   async save(
     sessionId: string,
     state: Uint8Array,
-    contentPreview: string
+    contentPreview: string,
+    kind: "file" | "project" = "file"
   ): Promise<void> {
     await this.pool.query(
-      `INSERT INTO sessions (session_id, yjs_state, content_preview, updated_at)
-       VALUES ($1, $2, $3, NOW())
+      `INSERT INTO sessions (session_id, yjs_state, content_preview, session_kind, updated_at)
+       VALUES ($1, $2, $3, $4, NOW())
        ON CONFLICT (session_id) DO UPDATE SET
          yjs_state = EXCLUDED.yjs_state,
          content_preview = EXCLUDED.content_preview,
+         session_kind = EXCLUDED.session_kind,
          updated_at = NOW()`,
-      [sessionId, Buffer.from(state), contentPreview]
+      [sessionId, Buffer.from(state), contentPreview, kind]
     );
   }
 
@@ -74,14 +76,18 @@ export class PostgresDocumentStore implements DocumentStore {
 }
 
 async function runMigrations(pool: pg.Pool): Promise<void> {
-  const migrationFile = path.join(
+  const migrationsDir = path.join(
     path.dirname(fileURLToPath(import.meta.url)),
     "..",
-    "migrations",
-    "001_create_sessions.sql"
+    "migrations"
   );
-  const sql = await fs.readFile(migrationFile, "utf8");
-  await pool.query(sql);
+  const files = (await fs.readdir(migrationsDir))
+    .filter((name) => name.endsWith(".sql"))
+    .sort();
+  for (const file of files) {
+    const sql = await fs.readFile(path.join(migrationsDir, file), "utf8");
+    await pool.query(sql);
+  }
 }
 
 function errorMessage(error: unknown): string {

@@ -57,14 +57,20 @@ export class PresenceController implements vscode.Disposable {
   private pendingCursor: EncodedCursor | null | undefined;
   private lastCursor: EncodedCursor | null = null;
 
+  private uri: vscode.Uri | undefined;
+  private ytext: Y.Text | undefined;
+  private activeFileId: string | null = null;
+
   constructor(
-    private readonly uri: vscode.Uri,
+    uri: vscode.Uri | undefined,
     private readonly ydoc: Y.Doc,
-    private readonly ytext: Y.Text,
+    ytext: Y.Text | undefined,
     private readonly awareness: AwarenessHandle,
     displayName: string,
     private readonly onChange: (collaborators: CollaboratorAwareness[]) => void
   ) {
+    this.uri = uri;
+    this.ytext = ytext;
     this.displayName = sanitizeDisplayName(displayName) ?? "Developer";
     this.color = pickCollaboratorColor(
       this.displayName,
@@ -85,7 +91,7 @@ export class PresenceController implements vscode.Disposable {
         this.scheduleRender();
       }),
       vscode.workspace.onDidChangeTextDocument((event) => {
-        if (event.document.uri.toString() === this.uri.toString()) {
+        if (this.uri && event.document.uri.toString() === this.uri.toString()) {
           this.scheduleRender();
         }
       })
@@ -112,6 +118,20 @@ export class PresenceController implements vscode.Disposable {
     }
     this.displayName = sanitized;
     this.publishLocal();
+    this.emit();
+  }
+
+  setActiveFile(
+    uri: vscode.Uri | undefined,
+    ytext: Y.Text | undefined,
+    fileId: string | null
+  ): void {
+    this.uri = uri;
+    this.ytext = ytext;
+    this.activeFileId = fileId;
+    this.lastCursor = null;
+    this.publishCurrentSelection(true);
+    this.scheduleRender();
     this.emit();
   }
 
@@ -176,7 +196,7 @@ export class PresenceController implements vscode.Disposable {
   };
 
   private onSelection(event: vscode.TextEditorSelectionChangeEvent): void {
-    if (event.textEditor.document.uri.toString() !== this.uri.toString()) {
+    if (!this.uri || event.textEditor.document.uri.toString() !== this.uri.toString()) {
       return;
     }
     const selection = event.selections[0];
@@ -187,10 +207,15 @@ export class PresenceController implements vscode.Disposable {
   }
 
   private publishCurrentSelection(immediate = false): void {
+    if (!this.uri || !this.ytext) {
+      this.flushCursor(null);
+      return;
+    }
     const editor = vscode.window.visibleTextEditors.find(
-      (item) => item.document.uri.toString() === this.uri.toString()
+      (item) => item.document.uri.toString() === this.uri?.toString()
     ) ?? vscode.window.activeTextEditor;
     if (!editor || editor.document.uri.toString() !== this.uri.toString()) {
+      this.flushCursor(null);
       return;
     }
     const selection = editor.selections[0] ?? editor.selection;
@@ -203,6 +228,9 @@ export class PresenceController implements vscode.Disposable {
   ): void {
     const document = this.document();
     if (!document) {
+      return;
+    }
+    if (!this.ytext) {
       return;
     }
     const cursor = encodeCursor(
@@ -243,7 +271,8 @@ export class PresenceController implements vscode.Disposable {
       this.awareness,
       this.displayName,
       this.color,
-      this.lastCursor
+      this.lastCursor,
+      this.activeFileId
     );
   }
 
@@ -285,7 +314,9 @@ export class PresenceController implements vscode.Disposable {
       return;
     }
 
-    const remotes = this.remoteCollaborators();
+    const remotes = this.remoteCollaborators().filter(
+      (remote) => remote.fileId === this.activeFileId
+    );
     const seen = new Set<number>();
     for (const remote of remotes) {
       seen.add(remote.clientId);
@@ -369,8 +400,11 @@ export class PresenceController implements vscode.Disposable {
   }
 
   private visibleEditors(): vscode.TextEditor[] {
+    if (!this.uri) {
+      return [];
+    }
     return vscode.window.visibleTextEditors.filter(
-      (editor) => editor.document.uri.toString() === this.uri.toString()
+      (editor) => editor.document.uri.toString() === this.uri?.toString()
     );
   }
 
@@ -391,8 +425,11 @@ export class PresenceController implements vscode.Disposable {
   }
 
   private document(): vscode.TextDocument | undefined {
+    if (!this.uri) {
+      return undefined;
+    }
     return vscode.workspace.textDocuments.find(
-      (document) => document.uri.toString() === this.uri.toString()
+      (document) => document.uri.toString() === this.uri?.toString()
     );
   }
 

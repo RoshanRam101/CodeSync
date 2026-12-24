@@ -47,6 +47,10 @@ export class DocumentBinding implements vscode.Disposable {
    * they live on the local Y.Doc while the session stays open, including
    * while the WebSocket is down, and merge through CRDT sync on reconnect.
    */
+  markSynced(): void {
+    this.synced = true;
+  }
+
   async afterInitialSync(): Promise<void> {
     if (this.disposed) {
       return;

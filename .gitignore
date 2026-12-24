@@ -1,0 +1,14 @@
+node_modules/
+dist/
+out/
+coverage/
+*.vsix
+*.log
+.DS_Store
+.env
+.env.*
+!.env.example
+.vscode-test/
+.vscode-test-user-data/
+.turbo/
+*.tsbuildinfo

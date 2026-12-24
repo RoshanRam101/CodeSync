@@ -254,16 +254,16 @@ While a device is offline, its local files cannot be updated remotely. CodeSync 
 ## Development Roadmap
 
 ### Phase 1 — Project Foundation
-- [ ] Initialize the VS Code extension
-- [ ] Create the Node.js synchronization server
-- [ ] Establish WebSocket communication
-- [ ] Configure local development environment
+- [x] Initialize the VS Code extension
+- [x] Create the Node.js synchronization server
+- [x] Establish WebSocket communication
+- [x] Configure local development environment
 
 ### Phase 2 — Real-Time Editing
-- [ ] Integrate Yjs document synchronization
-- [ ] Synchronize edits between two VS Code instances
-- [ ] Support simultaneous insertions and deletions
-- [ ] Verify document convergence across clients
+- [x] Integrate Yjs document synchronization
+- [x] Synchronize edits between two VS Code instances
+- [x] Support simultaneous insertions and deletions
+- [x] Verify document convergence across clients
 
 ### Phase 3 — Persistent Collaboration
 - [ ] Implement server-side document persistence
@@ -302,11 +302,106 @@ While a device is offline, its local files cannot be updated remotely. CodeSync 
 
 ## Project Status
 
-**Status: Planning / Initial Development**
+**Status: Milestone 1 complete (foundation and live editing)**
 
-CodeSync is currently in the architecture and development planning stage. The features and technologies described in this README represent the intended design and implementation roadmap, not completed functionality.
+The repository now contains a working local prototype:
 
-Initial development will focus on demonstrating reliable real-time editing between two VS Code instances, followed by persistent synchronization and host-independent collaboration.
+- TypeScript monorepo with a VS Code extension, Yjs WebSocket server, and shared libraries
+- Real-time collaborative editing of one selected file
+- Concurrent inserts/deletes that converge via Yjs CRDTs
+- Host-independent sessions for as long as the local sync server stays running
+- Automated unit and multi-client synchronization tests
+
+Not in Milestone 1: PostgreSQL persistence, remote cursors, multi-file workspaces, protected editing, authentication, or cloud hosting.
+
+---
+
+## Repository Layout
+
+```text
+CodeSync/
+├── apps/
+│   ├── vscode-extension/   # VS Code client: commands, editor binding, status
+│   └── sync-server/        # Host-independent Yjs WebSocket server
+├── packages/
+│   └── shared/             # Protocol constants, IDs, Yjs text helpers
+├── tests/                  # Multi-client WebSocket integration tests
+├── fixtures/               # Sample workspaces for two Extension Hosts
+└── package.json            # npm workspaces root
+```
+
+The extension never hosts the session. It is a client of `apps/sync-server`. Document identity is a shared session ID (`cs-…`), not a local absolute path.
+
+---
+
+## Milestone 1 Architecture
+
+```text
+VS Code A  --Yjs update-->  Sync Server (in-memory Y.Doc)  --Yjs update-->  VS Code B
+     ^                              |                                         |
+     |                              |  room stays alive after disconnects     |
+     +-------- reconnect pulls authoritative CRDT state ----------------------+
+```
+
+**Editor binding.** Local `onDidChangeTextDocument` events become Y.Text inserts/deletes tagged `codesync-local`. Remote Y.Text deltas become `WorkspaceEdit`s. Local-origin transactions and in-flight remote applies are ignored so VS Code events cannot ping-pong through Yjs.
+
+**Initial sync policy.** After the Yjs handshake:
+
+1. If the shared document is empty, the client seeds it from the local editor.
+2. If the shared document already has content, that content replaces the local editor buffer.
+3. A joining client's stale file must not overwrite newer shared state.
+
+**Persistence in this milestone.** Rooms are kept in server memory even after every client disconnects. Restarting the server still loses document state. Durable storage is Milestone 2.
+
+---
+
+## Local Development
+
+Requirements: Node.js 20+ and npm.
+
+```bash
+npm install
+npm test
+npm run build
+npm run dev:server
+```
+
+The server listens on `ws://127.0.0.1:1234` and `http://127.0.0.1:1234/health`.
+
+### Manual test with two VS Code windows
+
+1. Open this repository in VS Code / Cursor.
+2. Run **CodeSync: Two Editors** from the Run and Debug view (or start `npm run dev:server`, then launch **Extension Host A** and **Extension Host B**).
+3. In window A, open `shared.txt` and run **CodeSync: Start Collaboration Session**. Copy the session ID.
+4. In window B, open `shared.txt` and run **CodeSync: Join Collaboration Session**. Paste the session ID.
+5. Type in either editor. The other buffer should update in near real time.
+6. Close window A. Window B should keep working.
+7. Start A again, join the same session, and confirm B's edits appear.
+
+Default display names and the server URL can be set in VS Code settings:
+
+- `codesync.displayName`
+- `codesync.serverUrl` (default `ws://127.0.0.1:1234`)
+
+### Commands
+
+| Command | Purpose |
+| --- | --- |
+| `CodeSync: Start Collaboration Session` | Create a session ID and share the current file |
+| `CodeSync: Join Collaboration Session` | Join an existing session with the current file |
+| `CodeSync: Leave Collaboration Session` | Disconnect this editor |
+| `CodeSync: Copy Session ID` | Copy the active session ID |
+
+---
+
+## Known Limitations (Milestone 1)
+
+- One shared document per session. Project-wide file trees are Milestone 4.
+- Server state is in-memory only. A server restart empties all rooms.
+- No remote cursor or selection decorations yet (Milestone 3).
+- If two clients seed an empty room at the exact same instant with different local files, Yjs will merge both inserts (possible duplication). Join sequentially after the first seed for predictable results.
+- Shared text is written into the editor buffer; saving to disk is still a normal VS Code save.
+- The development server has no authentication. Do not expose it on a public network.
 
 ---
 

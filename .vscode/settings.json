@@ -1,0 +1,10 @@
+{
+  "typescript.tsdk": "node_modules/typescript/lib",
+  "files.exclude": {
+    "**/.vscode-test-user-data": true
+  },
+  "search.exclude": {
+    "**/node_modules": true,
+    "**/.vscode-test-user-data": true
+  }
+}

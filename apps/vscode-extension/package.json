@@ -1,0 +1,70 @@
+{
+  "name": "codesync",
+  "displayName": "CodeSync",
+  "description": "Host-independent real-time collaborative editing for VS Code",
+  "version": "0.1.0",
+  "publisher": "codesync",
+  "private": true,
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "codesync.startSession",
+        "title": "CodeSync: Start Collaboration Session"
+      },
+      {
+        "command": "codesync.joinSession",
+        "title": "CodeSync: Join Collaboration Session"
+      },
+      {
+        "command": "codesync.leaveSession",
+        "title": "CodeSync: Leave Collaboration Session"
+      },
+      {
+        "command": "codesync.copySessionId",
+        "title": "CodeSync: Copy Session ID"
+      }
+    ],
+    "configuration": {
+      "title": "CodeSync",
+      "properties": {
+        "codesync.serverUrl": {
+          "type": "string",
+          "default": "ws://127.0.0.1:1234",
+          "description": "WebSocket URL of the CodeSync synchronization server."
+        },
+        "codesync.displayName": {
+          "type": "string",
+          "default": "",
+          "description": "Name shown to collaborators. If empty, CodeSync prompts when you join a session."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "vscode:prepublish": "npm run build"
+  },
+  "dependencies": {
+    "@codesync/shared": "0.1.0",
+    "ws": "^8.18.0",
+    "y-websocket": "^2.1.0",
+    "yjs": "^13.6.21"
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.80.0",
+    "@types/ws": "^8.5.13",
+    "esbuild": "^0.25.12"
+  }
+}

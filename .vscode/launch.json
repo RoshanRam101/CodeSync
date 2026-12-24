@@ -1,0 +1,53 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "CodeSync Server",
+      "type": "node",
+      "request": "launch",
+      "runtimeExecutable": "${workspaceFolder}/node_modules/.bin/tsx",
+      "args": ["apps/sync-server/src/cli.ts"],
+      "cwd": "${workspaceFolder}",
+      "env": {
+        "HOST": "127.0.0.1",
+        "PORT": "1234"
+      },
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Extension Host A",
+      "type": "extensionHost",
+      "request": "launch",
+      "args": [
+        "--extensionDevelopmentPath=${workspaceFolder}/apps/vscode-extension",
+        "--user-data-dir=${workspaceFolder}/.vscode-test-user-data/host-a",
+        "${workspaceFolder}/fixtures/workspace-a"
+      ],
+      "outFiles": ["${workspaceFolder}/apps/vscode-extension/out/**/*.js"],
+      "preLaunchTask": "build-extension"
+    },
+    {
+      "name": "Extension Host B",
+      "type": "extensionHost",
+      "request": "launch",
+      "args": [
+        "--extensionDevelopmentPath=${workspaceFolder}/apps/vscode-extension",
+        "--user-data-dir=${workspaceFolder}/.vscode-test-user-data/host-b",
+        "${workspaceFolder}/fixtures/workspace-b"
+      ],
+      "outFiles": ["${workspaceFolder}/apps/vscode-extension/out/**/*.js"],
+      "preLaunchTask": "build-extension"
+    }
+  ],
+  "compounds": [
+    {
+      "name": "CodeSync: Two Editors",
+      "configurations": [
+        "CodeSync Server",
+        "Extension Host A",
+        "Extension Host B"
+      ],
+      "stopAll": true
+    }
+  ]
+}

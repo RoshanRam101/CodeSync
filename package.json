@@ -1,0 +1,38 @@
+{
+  "name": "@codesync/monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Real-time, host-independent collaborative coding for Visual Studio Code",
+  "workspaces": [
+    "apps/vscode-extension",
+    "apps/sync-server",
+    "packages/shared"
+  ],
+  "scripts": {
+    "build": "npm run build -w @codesync/shared && npm run typecheck -w @codesync/sync-server && npm run build -w codesync",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "dev:server": "npm run dev -w @codesync/sync-server",
+    "start:server": "npm run start -w @codesync/sync-server",
+    "watch:extension": "npm run watch -w codesync"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "overrides": {
+    "vite": "6.4.6",
+    "esbuild": "0.25.12"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/ws": "^8.5.13",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^4.1.12",
+    "ws": "^8.18.0",
+    "y-websocket": "^2.1.0",
+    "yjs": "^13.6.21"
+  }
+}

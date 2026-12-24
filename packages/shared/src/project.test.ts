@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import {
+  CONTENTS_MAP,
   conflictingPathIds,
   deleteEntry,
+  fileTextName,
   findEntryByPath,
   generateFileId,
   getFileText,
   importLocalTree,
+  isYText,
   listEntries,
   projectPreview,
   renameEntry,
@@ -136,6 +139,32 @@ describe("project CRDT model", () => {
     expect(getFileText(a, id1)?.toString()).toBe("aA");
     expect(getFileText(a, id2)?.toString()).toBe("bB");
     expect(getFileText(a, id1)?.toString()).toBe(getFileText(b, id1)?.toString());
+  });
+
+  it("stores file text as a top-level named Y.Text that survives pre-created maps", () => {
+    const host = projectDoc();
+    upsertFile(host, "src/main.ts", { content: "from-host\n" });
+    const id = findEntryByPath(host, "src/main.ts")?.id ?? "";
+    expect(host.share.has(fileTextName(id))).toBe(true);
+    expect(isYText(getFileText(host, id))).toBe(true);
+
+    const joiner = new Y.Doc();
+    joiner.getMap("meta");
+    joiner.getMap("entries");
+    joiner.getMap(CONTENTS_MAP);
+    Y.applyUpdate(joiner, Y.encodeStateAsUpdate(host));
+    expect(getFileText(joiner, id)?.toString()).toBe("from-host\n");
+  });
+
+  it("reads nested Y.Text values even when instanceof would fail", () => {
+    const ydoc = projectDoc();
+    const id = "f-cccccccccccc";
+    const nested = new Y.Text();
+    ydoc.getMap(CONTENTS_MAP).set(id, nested);
+    nested.insert(0, "legacy");
+    const retrieved = ydoc.getMap(CONTENTS_MAP).get(id);
+    expect(isYText(retrieved)).toBe(true);
+    expect(getFileText(ydoc, id)?.toString()).toBe("legacy");
   });
 
   it("omits binary files from collaborative text", () => {

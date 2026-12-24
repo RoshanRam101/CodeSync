@@ -586,7 +586,7 @@ VS Code A (workspace)  --one Y.Doc-->  Sync Server  --BYTEA snapshot-->  Postgre
         |                                 |
         |  meta.kind = "project"          +-- restore whole Y.Doc before clients
         |  entries: fileId → {path, kind}
-        |  contents: fileId → Y.Text
+        |  Y.Text("cs-file:<fileId>") per text file
         v
 VS Code B reconstructs relative paths into its own folder
 ```
@@ -597,7 +597,7 @@ VS Code B reconstructs relative paths into its own folder
 | --- | --- | --- |
 | Commands | Start / Join Collaboration Session | Start / Join Project Collaboration |
 | Identity | Session ID `cs-…` | Same ID format; `meta.kind = "project"` |
-| Shared state | `Y.Text("content")` | One `Y.Doc` with a manifest plus per-file `Y.Text` |
+| Shared state | `Y.Text("content")` | One `Y.Doc` with a path manifest plus `Y.Text("cs-file:<id>")` per file |
 | Persistence | One BYTEA snapshot | The **same** BYTEA snapshot of that `Y.Doc` |
 | Leave on editor close | Yes | No — the workspace session stays open |
 | Cursors | One document | Scoped by `fileId` so Bob’s caret is not drawn in the wrong file |
@@ -616,7 +616,9 @@ Starting a project session scans the current workspace folder, shows a preview o
 
 Joining never silently overwrites a folder. If the destination already has files, CodeSync asks for confirmation. Matching shared paths are replaced with the current snapshot. **Unrelated local files are not deleted.**
 
-Late joiners receive the current Yjs state after the handshake. Stale local copies of shared paths yield to the shared snapshot. Absolute paths are never used as identity; only workspace-relative POSIX paths are stored, and `../` traversal is rejected.
+Late joiners receive the current Yjs state after the handshake. Stale local copies of shared paths yield to the shared snapshot, **including files that are already open in editor tabs** — the buffer is replaced; the joiner's leftover fixture text is not published into Yjs. Absolute paths are never used as identity; only workspace-relative POSIX paths are stored, and `../` traversal is rejected.
+
+Each text file is a top-level named `Y.Text` (`cs-file:<fileId>`), the same CRDT mechanism as single-file sessions, keyed by the stable file id rather than the path.
 
 ### File and folder synchronization
 

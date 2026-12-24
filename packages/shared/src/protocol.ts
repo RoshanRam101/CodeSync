@@ -59,3 +59,22 @@ export function planInitialSync(
   }
   return "apply-shared";
 }
+
+/**
+ * Project joiners must never seed Y.Text from a stale local buffer.
+ * Empty shared text still applies (blank file), rather than publishing
+ * the joiner's leftover fixture contents.
+ */
+export function planProjectHydration(
+  sharedText: string,
+  localText: string,
+  role: "host" | "joiner"
+): InitialSyncPlan {
+  if (sharedText === localText) {
+    return "none";
+  }
+  if (role === "joiner") {
+    return "apply-shared";
+  }
+  return planInitialSync(sharedText, localText);
+}

@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import * as Y from "yjs";
-import { LOCAL_ORIGIN, planInitialSync, YTEXT_FIELD } from "./protocol.js";
+import {
+  LOCAL_ORIGIN,
+  planInitialSync,
+  planProjectHydration,
+  YTEXT_FIELD
+} from "./protocol.js";
 import {
   applyContentChangesToYText,
   isLocalOrigin,
@@ -26,6 +31,24 @@ describe("planInitialSync", () => {
   it("applies shared content instead of overwriting with stale local text", () => {
     expect(planInitialSync("shared-latest", "stale-local")).toBe("apply-shared");
     expect(planInitialSync("shared-latest", "")).toBe("apply-shared");
+  });
+});
+
+describe("planProjectHydration", () => {
+  it("never seeds a joiner's stale local file into the shared snapshot", () => {
+    expect(
+      planProjectHydration("", "Waiting to join a CodeSync project session.", "joiner")
+    ).toBe("apply-shared");
+    expect(planProjectHydration("from-host", "from-joiner", "joiner")).toBe(
+      "apply-shared"
+    );
+  });
+
+  it("lets the host seed an empty project file from disk", () => {
+    expect(planProjectHydration("", "from-host-disk", "host")).toBe("seed");
+    expect(planProjectHydration("from-host-disk", "from-host-disk", "host")).toBe(
+      "none"
+    );
   });
 });
 

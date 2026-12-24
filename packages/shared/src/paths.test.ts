@@ -4,6 +4,7 @@ import {
   matchExclude,
   normalizeRelativePath,
   parentPath,
+  relativeFromAbsolute,
   replacePathPrefix
 } from "./paths.js";
 
@@ -30,6 +31,18 @@ describe("path helpers", () => {
     expect(isPathPrefix("src", "src/main.ts")).toBe(true);
     expect(isPathPrefix("src", "src")).toBe(false);
     expect(replacePathPrefix("src/main.ts", "src", "lib")).toBe("lib/main.ts");
+    expect(
+      relativeFromAbsolute(
+        "/Users/me/fixtures/workspace-b",
+        "/Users/me/fixtures/workspace-b/src/main.ts"
+      )
+    ).toBe("src/main.ts");
+    expect(
+      relativeFromAbsolute(
+        "/Users/me/fixtures/workspace-b",
+        "/users/me/fixtures/workspace-b/src/main.ts"
+      )
+    ).toBe("src/main.ts");
   });
 
   it("matches exclusion patterns", () => {

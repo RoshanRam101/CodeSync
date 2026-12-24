@@ -33,6 +33,33 @@ export function normalizeRelativePath(value: unknown): string | null {
   return parts.join("/");
 }
 
+/**
+ * Workspace-relative POSIX path from two filesystem paths.
+ * Uses a case-insensitive prefix check so macOS / Windows URIs that
+ * differ only in drive-letter or path case still bind.
+ */
+export function relativeFromAbsolute(
+  rootPath: string,
+  targetPath: string
+): string | null {
+  const root = rootPath.replace(/\\/g, "/").replace(/\/+$/, "");
+  const target = targetPath.replace(/\\/g, "/");
+  if (root.length === 0 || target.length === 0) {
+    return null;
+  }
+  if (target === root || target.toLowerCase() === root.toLowerCase()) {
+    return null;
+  }
+  const prefix = `${root}/`;
+  const matches =
+    target.startsWith(prefix) ||
+    target.toLowerCase().startsWith(prefix.toLowerCase());
+  if (!matches) {
+    return null;
+  }
+  return normalizeRelativePath(target.slice(root.length + 1));
+}
+
 export function parentPath(relativePath: string): string | null {
   const normalized = normalizeRelativePath(relativePath);
   if (!normalized) {

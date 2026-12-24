@@ -2,7 +2,9 @@ import {
   applyContentChangesToYText,
   isLocalOrigin,
   planInitialSync,
+  planProjectHydration,
   yTextDeltaToReplaces,
+  type InitialSyncPlan,
   type YTextDelta
 } from "@codesync/shared";
 import * as vscode from "vscode";
@@ -51,7 +53,10 @@ export class DocumentBinding implements vscode.Disposable {
     this.synced = true;
   }
 
-  async afterInitialSync(): Promise<void> {
+  async afterInitialSync(options?: {
+    allowSeed?: boolean;
+    role?: "host" | "joiner";
+  }): Promise<void> {
     if (this.disposed) {
       return;
     }
@@ -63,7 +68,7 @@ export class DocumentBinding implements vscode.Disposable {
 
     const shared = this.ytext.toString();
     const local = document.getText();
-    const plan = planInitialSync(shared, local);
+    const plan = this.planHydration(shared, local, options);
     this.synced = true;
 
     if (plan === "seed") {
@@ -73,6 +78,20 @@ export class DocumentBinding implements vscode.Disposable {
     } else if (plan === "apply-shared") {
       await this.replaceDocument(document, this.ytext.toString());
     }
+  }
+
+  private planHydration(
+    shared: string,
+    local: string,
+    options?: { allowSeed?: boolean; role?: "host" | "joiner" }
+  ): InitialSyncPlan {
+    if (options?.role) {
+      return planProjectHydration(shared, local, options.role);
+    }
+    if (options?.allowSeed === false) {
+      return planProjectHydration(shared, local, "joiner");
+    }
+    return planInitialSync(shared, local);
   }
 
   dispose(): void {

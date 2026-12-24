@@ -480,7 +480,8 @@ export class SessionController implements vscode.Disposable {
       options.root,
       ydoc,
       presence,
-      getExcludePatterns()
+      getExcludePatterns(),
+      options.seed ? "host" : "joiner"
     );
 
     const session: ProjectSession = {

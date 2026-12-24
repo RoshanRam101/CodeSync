@@ -5,6 +5,7 @@ import { matchExclude, normalizeRelativePath, replacePathPrefix } from "./paths.
 export const META_MAP = "meta";
 export const ENTRIES_MAP = "entries";
 export const CONTENTS_MAP = "contents";
+export const FILE_TEXT_PREFIX = "cs-file:";
 export const SESSION_KIND_FILE = "file";
 export const SESSION_KIND_PROJECT = "project";
 export const PROJECT_ORIGIN = "codesync-project";
@@ -201,20 +202,70 @@ export function findEntryById(ydoc: Y.Doc, id: string): ProjectEntry | null {
   return parseEntry(id, ydoc.getMap(ENTRIES_MAP).get(id));
 }
 
-export function getFileText(ydoc: Y.Doc, fileId: string): Y.Text | null {
-  const value = ydoc.getMap(CONTENTS_MAP).get(fileId);
-  return value instanceof Y.Text ? value : null;
+export function fileTextName(fileId: string): string {
+  return `${FILE_TEXT_PREFIX}${fileId}`;
 }
 
+/**
+ * Duck-type Y.Text. `instanceof` fails when the VS Code extension bundle
+ * contains more than one copy of yjs (extension vs y-websocket vs shared).
+ */
+export function isYText(value: unknown): value is Y.Text {
+  if (value instanceof Y.Text) {
+    return true;
+  }
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const record = value as {
+    insert?: unknown;
+    delete?: unknown;
+    observe?: unknown;
+    toDelta?: unknown;
+  };
+  return (
+    typeof record.insert === "function" &&
+    typeof record.delete === "function" &&
+    typeof record.observe === "function" &&
+    typeof record.toDelta === "function"
+  );
+}
+
+export function getFileText(ydoc: Y.Doc, fileId: string): Y.Text | null {
+  const name = fileTextName(fileId);
+  if (ydoc.share.has(name)) {
+    return ydoc.getText(name);
+  }
+  if (ydoc.share.has(CONTENTS_MAP)) {
+    const nested = ydoc.getMap(CONTENTS_MAP).get(fileId);
+    if (isYText(nested)) {
+      return nested;
+    }
+  }
+  return null;
+}
+
+/**
+ * Per-file CRDT text uses a top-level named Y.Text (`cs-file:<id>`), the
+ * same mechanism as single-file sessions. Nested `Y.Map` values are still
+ * read so sessions created before this fix keep their content.
+ */
 export function ensureFileText(ydoc: Y.Doc, fileId: string): Y.Text {
-  const contents = ydoc.getMap(CONTENTS_MAP);
-  const existing = contents.get(fileId);
-  if (existing instanceof Y.Text) {
+  const existing = getFileText(ydoc, fileId);
+  if (existing) {
     return existing;
   }
-  const text = new Y.Text();
-  contents.set(fileId, text);
-  return text;
+  return ydoc.getText(fileTextName(fileId));
+}
+
+export function clearFileText(ydoc: Y.Doc, fileId: string): void {
+  if (ydoc.share.has(CONTENTS_MAP)) {
+    ydoc.getMap(CONTENTS_MAP).delete(fileId);
+  }
+  const text = getFileText(ydoc, fileId);
+  if (text && text.length > 0) {
+    text.delete(0, text.length);
+  }
 }
 
 function ensureParentDirs(ydoc: Y.Doc, path: string): void {
@@ -308,6 +359,7 @@ export function deleteEntry(ydoc: Y.Doc, path: string): string[] {
     if (entry.path === normalized || entry.path.startsWith(`${normalized}/`)) {
       entries.delete(entry.id);
       contents.delete(entry.id);
+      clearFileText(ydoc, entry.id);
       removed.push(entry.id);
     }
   }

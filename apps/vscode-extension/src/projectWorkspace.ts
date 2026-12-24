@@ -9,7 +9,7 @@ import {
   isTextPath,
   looksBinary,
   matchExclude,
-  normalizeRelativePath,
+  relativeFromAbsolute,
   renameEntry,
   uniqueEntriesByPath,
   upsertDir,
@@ -35,7 +35,8 @@ export class ProjectWorkspace implements vscode.Disposable {
     readonly root: vscode.Uri,
     readonly ydoc: Y.Doc,
     private readonly presence: PresenceController,
-    private readonly exclusions: readonly string[] = DEFAULT_EXCLUSIONS
+    private readonly exclusions: readonly string[] = DEFAULT_EXCLUSIONS,
+    private readonly role: "host" | "joiner" = "joiner"
   ) {
     this.disposables.push(
       vscode.workspace.onDidCreateFiles((event) => {
@@ -48,7 +49,7 @@ export class ProjectWorkspace implements vscode.Disposable {
         this.onRenamed(event.files);
       }),
       vscode.workspace.onDidOpenTextDocument((document) => {
-        this.bindIfShared(document);
+        void this.bindIfShared(document);
       }),
       vscode.window.onDidChangeActiveTextEditor((editor) => {
         this.syncActiveEditor(editor);
@@ -70,7 +71,7 @@ export class ProjectWorkspace implements vscode.Disposable {
     importLocalTree(this.ydoc, seeds, this.exclusions);
     this.remember(uniqueEntriesByPath(this.ydoc));
     this.observeAllTexts();
-    this.bindOpenDocuments();
+    await this.bindOpenDocuments();
     this.syncActiveEditor(vscode.window.activeTextEditor);
     return seeds.filter((seed) => seed.kind === "file" && !seed.omitted && !seed.binary)
       .length;
@@ -79,7 +80,7 @@ export class ProjectWorkspace implements vscode.Disposable {
   async materializeFromShared(): Promise<void> {
     this.observeAllTexts();
     await this.applyManifest();
-    this.bindOpenDocuments();
+    await this.bindOpenDocuments();
     this.syncActiveEditor(vscode.window.activeTextEditor);
   }
 
@@ -102,15 +103,7 @@ export class ProjectWorkspace implements vscode.Disposable {
   }
 
   relativePath(uri: vscode.Uri): string | null {
-    const root = this.root.toString().replace(/\/+$/, "");
-    const target = uri.toString();
-    if (target !== root && !target.startsWith(`${root}/`)) {
-      return null;
-    }
-    if (target === root) {
-      return null;
-    }
-    return normalizeRelativePath(decodeURIComponent(target.slice(root.length + 1)));
+    return relativeFromAbsolute(this.root.fsPath, uri.fsPath);
   }
 
   private uriFor(relative: string): vscode.Uri {
@@ -160,7 +153,8 @@ export class ProjectWorkspace implements vscode.Disposable {
           this.rebind(entry.id, dest);
         }
       }
-      this.bindOpenDocuments();
+      this.observeAllTexts();
+      await this.bindOpenDocuments();
     } finally {
       this.remember(next);
       setTimeout(() => {
@@ -180,12 +174,11 @@ export class ProjectWorkspace implements vscode.Disposable {
     if (entry.binary || entry.omitted) {
       return;
     }
-    const text = getFileText(this.ydoc, entry.id)?.toString() ?? "";
-    const open = vscode.workspace.textDocuments.find(
-      (document) => document.uri.toString() === uri.toString()
-    );
+    const ytext = getFileText(this.ydoc, entry.id);
+    const text = ytext?.toString() ?? "";
+    const open = this.findOpenDocument(uri);
     if (open) {
-      this.bindIfShared(open);
+      await this.bindIfShared(open);
       return;
     }
     await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(uri, ".."));
@@ -245,13 +238,23 @@ export class ProjectWorkspace implements vscode.Disposable {
     this.textObservers.set(fileId, observer);
   }
 
-  private bindOpenDocuments(): void {
-    for (const document of vscode.workspace.textDocuments) {
-      this.bindIfShared(document);
-    }
+  private findOpenDocument(uri: vscode.Uri): vscode.TextDocument | undefined {
+    const targetFs = uri.fsPath.replace(/\\/g, "/").toLowerCase();
+    const targetUri = uri.toString();
+    return vscode.workspace.textDocuments.find(
+      (document) =>
+        document.uri.toString() === targetUri ||
+        document.uri.fsPath.replace(/\\/g, "/").toLowerCase() === targetFs
+    );
   }
 
-  private bindIfShared(document: vscode.TextDocument): void {
+  private async bindOpenDocuments(): Promise<void> {
+    await Promise.all(
+      vscode.workspace.textDocuments.map((document) => this.bindIfShared(document))
+    );
+  }
+
+  private async bindIfShared(document: vscode.TextDocument): Promise<void> {
     const relative = this.relativePath(document.uri);
     if (!relative) {
       return;
@@ -260,19 +263,16 @@ export class ProjectWorkspace implements vscode.Disposable {
     if (!entry || entry.kind !== "file" || entry.binary || entry.omitted) {
       return;
     }
-    if (this.bindings.has(entry.id)) {
-      return;
-    }
     const ytext = getFileText(this.ydoc, entry.id);
     if (!ytext) {
       return;
     }
-    const binding = new DocumentBinding(document.uri, this.ydoc, ytext);
-    binding.markSynced();
-    if (document.getText() !== ytext.toString()) {
-      void binding.afterInitialSync();
+    let binding = this.bindings.get(entry.id);
+    if (!binding) {
+      binding = new DocumentBinding(document.uri, this.ydoc, ytext);
+      this.bindings.set(entry.id, binding);
     }
-    this.bindings.set(entry.id, binding);
+    await binding.afterInitialSync({ role: this.role });
   }
 
   private syncActiveEditor(editor: vscode.TextEditor | undefined): void {
@@ -286,7 +286,7 @@ export class ProjectWorkspace implements vscode.Disposable {
       this.presence.setActiveFile(undefined, undefined, null);
       return;
     }
-    this.bindIfShared(editor.document);
+    void this.bindIfShared(editor.document);
     this.presence.setActiveFile(
       editor.document.uri,
       getFileText(this.ydoc, entry.id) ?? undefined,
@@ -350,7 +350,7 @@ export class ProjectWorkspace implements vscode.Disposable {
           (document) => document.uri.toString() === newUri.toString()
         );
         if (opened) {
-          this.bindIfShared(opened);
+          void this.bindIfShared(opened);
         }
         this.syncActiveEditor(vscode.window.activeTextEditor);
       }
@@ -367,7 +367,7 @@ export class ProjectWorkspace implements vscode.Disposable {
       (document) => document.uri.toString() === uri.toString()
     );
     if (opened) {
-      this.bindIfShared(opened);
+      void this.bindIfShared(opened);
     }
   }
 

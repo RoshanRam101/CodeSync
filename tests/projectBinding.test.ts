@@ -1,0 +1,296 @@
+import {
+  applyContentChangesToYText,
+  findEntryByPath,
+  getFileText,
+  importLocalTree,
+  isLocalOrigin,
+  planProjectHydration,
+  yTextDeltaToReplaces,
+  type ContentChange,
+  type TextReplace,
+  type YTextDelta
+} from "@codesync/shared";
+import {
+  PostgresDocumentStore,
+  startSyncServer,
+  type SyncServer
+} from "@codesync/sync-server";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import * as Y from "yjs";
+import {
+  connectClient,
+  ensureTestPostgres,
+  waitFor,
+  waitForSync,
+  type TestClient
+} from "./helpers.js";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const repoRoot = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  ".."
+);
+const TEST_DATABASE_URL =
+  process.env.CODESYNC_TEST_DATABASE_URL ??
+  "postgres://codesync:codesync@127.0.0.1:5432/codesync";
+
+const HOST_MAIN = `import { greet } from "./utils.ts";
+
+export function main(): string {
+  return greet("Roshan");
+}
+
+console.log("Hello from Roshan!");
+`;
+
+const JOINER_MAIN = `export function main(): string {
+  return "Waiting to join a CodeSync project session.";
+}
+
+console.log("Hello from Bob!");
+`;
+
+const HOST_UTILS = `export function greet(name: string): string {
+  return \`Hello, \${name}\`;
+}
+`;
+
+const JOINER_UTILS = `export function greet(name: string): string {
+  return \`Hello from Bob, \${name}\`;
+}
+`;
+
+/**
+ * Mirrors DocumentBinding + ProjectWorkspace bindIfShared without vscode.
+ * Open buffers are hydrated using planProjectHydration so a joiner's
+ * already-open tab cannot seed stale fixture text into Yjs.
+ */
+class ProjectEditor {
+  constructor(
+    public text: string,
+    private readonly ydoc: Y.Doc,
+    private readonly ytext: Y.Text,
+    role: "host" | "joiner"
+  ) {
+    this.ytext.observe((event, transaction) => {
+      if (isLocalOrigin(transaction.origin)) {
+        return;
+      }
+      this.applyRemote(yTextDeltaToReplaces(event.delta as YTextDelta));
+    });
+    this.hydrate(role);
+  }
+
+  private hydrate(role: "host" | "joiner"): void {
+    const plan = planProjectHydration(this.ytext.toString(), this.text, role);
+    if (plan === "seed") {
+      applyContentChangesToYText(this.ytext, this.ydoc, [
+        { rangeOffset: 0, rangeLength: 0, text: this.text }
+      ]);
+    } else if (plan === "apply-shared") {
+      this.text = this.ytext.toString();
+    }
+  }
+
+  insert(offset: number, value: string): void {
+    this.applyLocal({ rangeOffset: offset, rangeLength: 0, text: value });
+  }
+
+  private applyLocal(change: ContentChange): void {
+    this.text =
+      this.text.slice(0, change.rangeOffset) +
+      change.text +
+      this.text.slice(change.rangeOffset + change.rangeLength);
+    if (this.text === this.ytext.toString()) {
+      return;
+    }
+    applyContentChangesToYText(this.ytext, this.ydoc, [change]);
+  }
+
+  private applyRemote(replaces: TextReplace[]): void {
+    const ordered = [...replaces].sort((a, b) => b.offset - a.offset);
+    for (const replace of ordered) {
+      this.text =
+        this.text.slice(0, replace.offset) +
+        replace.text +
+        this.text.slice(replace.offset + replace.length);
+    }
+  }
+}
+
+function bindOpenFiles(
+  ydoc: Y.Doc,
+  open: Record<string, string>,
+  role: "host" | "joiner"
+): Map<string, ProjectEditor> {
+  const editors = new Map<string, ProjectEditor>();
+  for (const [relative, local] of Object.entries(open)) {
+    const entry = findEntryByPath(ydoc, relative);
+    const ytext = entry ? getFileText(ydoc, entry.id) : null;
+    if (!entry || !ytext) {
+      throw new Error(`No shared Y.Text for open file ${relative}`);
+    }
+    editors.set(relative, new ProjectEditor(local, ydoc, ytext, role));
+  }
+  return editors;
+}
+
+describe("project editor hydration", () => {
+  it("replaces a joiner's already-open stale tab with the host snapshot", () => {
+    const hostDoc = new Y.Doc();
+    hostDoc.getMap("entries");
+    hostDoc.getMap("contents");
+    importLocalTree(hostDoc, [
+      { path: "src/main.ts", kind: "file", content: HOST_MAIN },
+      { path: "src/utils.ts", kind: "file", content: HOST_UTILS }
+    ]);
+
+    const joinerDoc = new Y.Doc();
+    joinerDoc.getMap("entries");
+    joinerDoc.getMap("contents");
+    Y.applyUpdate(joinerDoc, Y.encodeStateAsUpdate(hostDoc));
+
+    const open = bindOpenFiles(
+      joinerDoc,
+      { "src/main.ts": JOINER_MAIN, "src/utils.ts": JOINER_UTILS },
+      "joiner"
+    );
+
+    expect(open.get("src/main.ts")?.text).toBe(HOST_MAIN);
+    expect(open.get("src/utils.ts")?.text).toBe(HOST_UTILS);
+    expect(
+      getFileText(joinerDoc, findEntryByPath(joinerDoc, "src/main.ts")?.id ?? "")
+        ?.toString()
+    ).toBe(HOST_MAIN);
+  });
+
+  it("does not publish the joiner fixture into the shared Y.Text", () => {
+    const hostDoc = new Y.Doc();
+    importLocalTree(hostDoc, [
+      { path: "src/main.ts", kind: "file", content: HOST_MAIN }
+    ]);
+    const joinerDoc = new Y.Doc();
+    Y.applyUpdate(joinerDoc, Y.encodeStateAsUpdate(hostDoc));
+    bindOpenFiles(joinerDoc, { "src/main.ts": JOINER_MAIN }, "joiner");
+    Y.applyUpdate(hostDoc, Y.encodeStateAsUpdate(joinerDoc));
+    expect(
+      getFileText(hostDoc, findEntryByPath(hostDoc, "src/main.ts")?.id ?? "")
+        ?.toString()
+    ).toBe(HOST_MAIN);
+    expect(HOST_MAIN).not.toContain("Waiting to join");
+  });
+});
+
+describe("project live binding over the sync server", () => {
+  let store: PostgresDocumentStore;
+  let closeServer: (() => Promise<void>) | undefined;
+  const clients: TestClient[] = [];
+
+  beforeAll(async () => {
+    await ensureTestPostgres(TEST_DATABASE_URL, repoRoot);
+    store = await PostgresDocumentStore.connect(TEST_DATABASE_URL);
+  }, 60_000);
+
+  afterAll(async () => {
+    await store?.close();
+  });
+
+  afterEach(async () => {
+    for (const client of clients.splice(0)) {
+      client.destroy();
+    }
+    if (closeServer) {
+      await closeServer();
+      closeServer = undefined;
+    }
+  });
+
+  async function start(): Promise<SyncServer> {
+    const server = await startSyncServer({
+      host: "127.0.0.1",
+      port: 0,
+      store
+    });
+    closeServer = () => server.close();
+    return server;
+  }
+
+  function track(client: TestClient): TestClient {
+    clients.push(client);
+    return client;
+  }
+
+  it("hydrates a joiner then syncs later edits on open files", async () => {
+    const room = `cs-bind-${Math.random().toString(36).slice(2, 10)}`;
+    const server = await start();
+    const alice = track(connectClient(server.url, room));
+    alice.ydoc.getMap("entries");
+    alice.ydoc.getMap("contents");
+    await waitForSync(alice.provider);
+
+    importLocalTree(alice.ydoc, [
+      { path: "src/main.ts", kind: "file", content: HOST_MAIN },
+      { path: "src/utils.ts", kind: "file", content: HOST_UTILS }
+    ]);
+    const aliceEditors = bindOpenFiles(
+      alice.ydoc,
+      { "src/main.ts": HOST_MAIN, "src/utils.ts": HOST_UTILS },
+      "host"
+    );
+
+    await waitFor(
+      () =>
+        getFileText(
+          server.getRoom(room)?.doc ?? new Y.Doc(),
+          findEntryByPath(alice.ydoc, "src/main.ts")?.id ?? ""
+        )?.toString() === HOST_MAIN
+    );
+    await server.getRoom(room)?.waitForIdle();
+
+    const bob = track(connectClient(server.url, room));
+    bob.ydoc.getMap("entries");
+    bob.ydoc.getMap("contents");
+    await waitForSync(bob.provider);
+    await waitFor(() => findEntryByPath(bob.ydoc, "src/main.ts") !== null);
+
+    const bobEditors = bindOpenFiles(
+      bob.ydoc,
+      { "src/main.ts": JOINER_MAIN, "src/utils.ts": JOINER_UTILS },
+      "joiner"
+    );
+    expect(bobEditors.get("src/main.ts")?.text).toBe(HOST_MAIN);
+    expect(bobEditors.get("src/utils.ts")?.text).toBe(HOST_UTILS);
+
+    aliceEditors.get("src/main.ts")?.insert(HOST_MAIN.length, "\n// roshan-live");
+    await waitFor(
+      () => bobEditors.get("src/main.ts")?.text.includes("// roshan-live") === true
+    );
+
+    const utils = bobEditors.get("src/utils.ts");
+    utils?.insert(utils.text.length, "\n// bob-live");
+    await waitFor(
+      () => aliceEditors.get("src/utils.ts")?.text.includes("// bob-live") === true
+    );
+
+    expect(aliceEditors.get("src/utils.ts")?.text).not.toContain("// roshan-live");
+    expect(bobEditors.get("src/main.ts")?.text).not.toContain("// bob-live");
+
+    const mainId = findEntryByPath(alice.ydoc, "src/main.ts")?.id ?? "";
+    aliceEditors.get("src/main.ts")?.insert(0, "A");
+    bobEditors.get("src/main.ts")?.insert(
+      bobEditors.get("src/main.ts")?.text.length ?? 0,
+      "B"
+    );
+    await waitFor(
+      () =>
+        aliceEditors.get("src/main.ts")?.text ===
+          bobEditors.get("src/main.ts")?.text &&
+        (aliceEditors.get("src/main.ts")?.text.includes("A") ?? false) &&
+        (aliceEditors.get("src/main.ts")?.text.includes("B") ?? false)
+    );
+    expect(getFileText(alice.ydoc, mainId)?.toString()).toBe(
+      getFileText(bob.ydoc, mainId)?.toString()
+    );
+  });
+});

@@ -1,10 +1,12 @@
 import {
   applyContentChangesToYText,
+  duplicateFileIdentities,
   findEntryByPath,
   getFileText,
   importLocalTree,
   isLocalOrigin,
   planProjectHydration,
+  planProjectMaterialize,
   yTextDeltaToReplaces,
   type ContentChange,
   type TextReplace,
@@ -292,5 +294,184 @@ describe("project live binding over the sync server", () => {
     expect(getFileText(alice.ydoc, mainId)?.toString()).toBe(
       getFileText(bob.ydoc, mainId)?.toString()
     );
+  });
+
+  it("hydrates every project file, including closed ones, then live-edits independently", async () => {
+    const hostFiles: Record<string, string> = {
+      "README.md": "# Host project\n",
+      "package.json":
+        '{"name":"codesync-sample-project","description":"Share the whole tree"}\n',
+      "src/main.ts": HOST_MAIN,
+      "src/utils.ts": HOST_UTILS,
+      "src/components/Button.tsx": "export function Button(): string { return \"<button>Share</button>\"; }\n"
+    };
+    const joinerFiles: Record<string, string> = {
+      "README.md": "# Sample Project (Workspace B)\n",
+      "package.json":
+        '{"name":"codesync-sample-project","description":"Join a CodeSync project session to receive the shared tree"}\n',
+      "src/main.ts": JOINER_MAIN,
+      "src/utils.ts": JOINER_UTILS,
+      "src/components/Button.tsx": "export function Button(): string { return \"<button>Join</button>\"; }\n"
+    };
+
+    const room = `cs-full-${Math.random().toString(36).slice(2, 10)}`;
+    const server = await start();
+    const alice = track(connectClient(server.url, room));
+    await waitForSync(alice.provider);
+    importLocalTree(
+      alice.ydoc,
+      Object.entries(hostFiles).map(([path, content]) => ({
+        path,
+        kind: "file" as const,
+        content
+      }))
+    );
+    await waitFor(() => findEntryByPath(alice.ydoc, "src/utils.ts") !== null);
+    await waitFor(
+      () =>
+        getFileText(
+          server.getRoom(room)?.doc ?? new Y.Doc(),
+          findEntryByPath(alice.ydoc, "package.json")?.id ?? ""
+        )?.toString() === hostFiles["package.json"]
+    );
+    await server.getRoom(room)?.waitForIdle();
+    expect(duplicateFileIdentities(alice.ydoc)).toEqual([]);
+
+    const bob = track(connectClient(server.url, room));
+    bob.ydoc.getMap("entries");
+    bob.ydoc.getMap("contents");
+    await waitForSync(bob.provider);
+    await waitFor(() => findEntryByPath(bob.ydoc, "src/components/Button.tsx") !== null);
+
+    const bobDisk = new Map(Object.entries(joinerFiles));
+    const bobOpen = new Set(["src/main.ts"]);
+    let concurrent = 0;
+    let maxConcurrent = 0;
+    const applyAction = async (
+      path: string,
+      content: string
+    ): Promise<void> => {
+      concurrent += 1;
+      maxConcurrent = Math.max(maxConcurrent, concurrent);
+      bobDisk.set(path, content);
+      concurrent -= 1;
+    };
+
+    const actions = planProjectMaterialize(
+      bob.ydoc,
+      bobOpen,
+      bobDisk
+    );
+    for (const action of actions) {
+      if (action.type !== "write-disk" && action.type !== "apply-editor") {
+        continue;
+      }
+      const content =
+        getFileText(bob.ydoc, action.fileId ?? "")?.toString() ?? "";
+      expect(action.fileId).toBe(findEntryByPath(bob.ydoc, action.path)?.id);
+      expect(content).toBe(hostFiles[action.path]);
+      expect(content).not.toBe(joinerFiles[action.path]);
+      await applyAction(action.path, content);
+    }
+    expect(maxConcurrent).toBe(1);
+
+    expect(bobDisk.get("src/main.ts")).toBe(HOST_MAIN);
+    expect(bobDisk.get("src/utils.ts")).toBe(HOST_UTILS);
+    expect(bobDisk.get("package.json")).toBe(hostFiles["package.json"]);
+    expect(bobDisk.get("src/components/Button.tsx")).toBe(
+      hostFiles["src/components/Button.tsx"]
+    );
+    expect(bobDisk.get("src/utils.ts")).not.toContain("Button");
+    expect(bobDisk.get("package.json")).not.toContain(
+      "Join a CodeSync project session"
+    );
+
+    const reopen = (relative: string): string => {
+      const id = findEntryByPath(bob.ydoc, relative)?.id ?? "";
+      return getFileText(bob.ydoc, id)?.toString() ?? "";
+    };
+    expect(reopen("src/utils.ts")).toBe(HOST_UTILS);
+    expect(reopen("package.json")).toBe(hostFiles["package.json"]);
+    expect(reopen("src/components/Button.tsx")).toBe(
+      hostFiles["src/components/Button.tsx"]
+    );
+
+    const aliceMain = bindOpenFiles(alice.ydoc, { "src/main.ts": HOST_MAIN }, "host");
+    const bobMain = bindOpenFiles(bob.ydoc, { "src/main.ts": HOST_MAIN }, "joiner");
+    aliceMain.get("src/main.ts")?.insert(HOST_MAIN.length, "\n// A-main");
+    await waitFor(() => bobMain.get("src/main.ts")?.text.includes("// A-main") === true);
+
+    const aliceUtils = bindOpenFiles(alice.ydoc, { "src/utils.ts": HOST_UTILS }, "host");
+    const bobUtils = bindOpenFiles(bob.ydoc, { "src/utils.ts": HOST_UTILS }, "joiner");
+    aliceUtils.get("src/utils.ts")?.insert(HOST_UTILS.length, "\n// A-utils");
+    await waitFor(() => bobUtils.get("src/utils.ts")?.text.includes("// A-utils") === true);
+
+    const alicePkg = bindOpenFiles(
+      alice.ydoc,
+      { "package.json": hostFiles["package.json"] ?? "" },
+      "host"
+    );
+    const bobPkg = bindOpenFiles(
+      bob.ydoc,
+      { "package.json": hostFiles["package.json"] ?? "" },
+      "joiner"
+    );
+    bobPkg.get("package.json")?.insert(
+      (hostFiles["package.json"] ?? "").length,
+      "\n// B-pkg"
+    );
+    await waitFor(() => alicePkg.get("package.json")?.text.includes("// B-pkg") === true);
+
+    const buttonHost = hostFiles["src/components/Button.tsx"] ?? "";
+    const aliceBtn = bindOpenFiles(
+      alice.ydoc,
+      { "src/components/Button.tsx": buttonHost },
+      "host"
+    );
+    const bobBtn = bindOpenFiles(
+      bob.ydoc,
+      { "src/components/Button.tsx": buttonHost },
+      "joiner"
+    );
+    aliceBtn.get("src/components/Button.tsx")?.insert(0, "A");
+    bobBtn.get("src/components/Button.tsx")?.insert(buttonHost.length, "B");
+    await waitFor(
+      () =>
+        aliceBtn.get("src/components/Button.tsx")?.text ===
+          bobBtn.get("src/components/Button.tsx")?.text &&
+        (aliceBtn.get("src/components/Button.tsx")?.text.includes("A") ?? false) &&
+        (aliceBtn.get("src/components/Button.tsx")?.text.includes("B") ?? false)
+    );
+
+    expect(getFileText(alice.ydoc, findEntryByPath(alice.ydoc, "src/utils.ts")?.id ?? "")?.toString()).not.toContain("Button");
+
+    const idsBefore = new Map(
+      ["README.md", "package.json", "src/main.ts", "src/utils.ts", "src/components/Button.tsx"].map(
+        (path) => [path, findEntryByPath(alice.ydoc, path)?.id]
+      )
+    );
+
+    alice.destroy();
+    bob.destroy();
+    clients.length = 0;
+    await server.close();
+    closeServer = undefined;
+
+    const restarted = await start();
+    const carol = track(connectClient(restarted.url, room));
+    await waitForSync(carol.provider);
+    await waitFor(() => findEntryByPath(carol.ydoc, "src/utils.ts") !== null);
+    expect(getFileText(carol.ydoc, idsBefore.get("src/utils.ts") ?? "")?.toString()).toContain(
+      HOST_UTILS.trim()
+    );
+    expect(findEntryByPath(carol.ydoc, "src/main.ts")?.id).toBe(idsBefore.get("src/main.ts"));
+    expect(findEntryByPath(carol.ydoc, "src/utils.ts")?.id).toBe(idsBefore.get("src/utils.ts"));
+    expect(findEntryByPath(carol.ydoc, "package.json")?.id).toBe(idsBefore.get("package.json"));
+    expect(findEntryByPath(carol.ydoc, "src/components/Button.tsx")?.id).toBe(
+      idsBefore.get("src/components/Button.tsx")
+    );
+    expect(
+      getFileText(carol.ydoc, idsBefore.get("package.json") ?? "")?.toString()
+    ).toContain("B-pkg");
   });
 });

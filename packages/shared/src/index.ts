@@ -95,6 +95,17 @@ export {
 } from "./project.js";
 
 export {
+  duplicateFileIdentities,
+  fileIdentityIndex,
+  formatHydrationTrace,
+  missingFileTexts,
+  planProjectMaterialize,
+  projectTextFiles,
+  type HydrationAction,
+  type HydrationTrace
+} from "./projectHydration.js";
+
+export {
   applyContentChangesToYText,
   isLocalOrigin,
   yTextDeltaToReplaces,

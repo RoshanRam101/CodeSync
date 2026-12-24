@@ -22,6 +22,7 @@ import * as Y from "yjs";
  *    VS Code -> Yjs path is skipped as a final feedback guard.
  */
 export class DocumentBinding implements vscode.Disposable {
+  private static editChain: Promise<void> = Promise.resolve();
   private readonly disposables: vscode.Disposable[] = [];
   private applyingRemote = false;
   private disposed = false;
@@ -188,14 +189,22 @@ export class DocumentBinding implements vscode.Disposable {
   }
 
   private async applyEdit(edit: vscode.WorkspaceEdit): Promise<void> {
-    this.applyingRemote = true;
-    try {
-      const applied = await vscode.workspace.applyEdit(edit);
-      if (!applied) {
-        console.warn("[codesync] WorkspaceEdit was not applied");
+    const run = async (): Promise<void> => {
+      this.applyingRemote = true;
+      try {
+        const applied = await vscode.workspace.applyEdit(edit);
+        if (!applied) {
+          console.warn("[codesync] WorkspaceEdit was not applied");
+        }
+      } finally {
+        this.applyingRemote = false;
       }
-    } finally {
-      this.applyingRemote = false;
-    }
+    };
+    const pending = DocumentBinding.editChain.then(run, run);
+    DocumentBinding.editChain = pending.then(
+      () => undefined,
+      () => undefined
+    );
+    await pending;
   }
 }

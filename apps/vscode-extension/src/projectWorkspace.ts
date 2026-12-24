@@ -4,11 +4,14 @@ import {
   MAX_FILE_BYTES,
   deleteEntry,
   findEntryByPath,
+  formatHydrationTrace,
   getFileText,
   importLocalTree,
   isTextPath,
   looksBinary,
   matchExclude,
+  missingFileTexts,
+  planProjectMaterialize,
   relativeFromAbsolute,
   renameEntry,
   uniqueEntriesByPath,
@@ -27,8 +30,10 @@ export class ProjectWorkspace implements vscode.Disposable {
   private readonly bindings = new Map<string, DocumentBinding>();
   private readonly known = new Map<string, ProjectEntry>();
   private applyingRemote = false;
-  private applyGeneration = 0;
+  /** Ignore FS and manifest side effects until the first full hydrate finishes. */
+  private paused = true;
   private disposed = false;
+  private manifestChain: Promise<void> = Promise.resolve();
   private textObservers = new Map<string, (event: Y.YTextEvent, tx: Y.Transaction) => void>();
 
   constructor(
@@ -59,7 +64,10 @@ export class ProjectWorkspace implements vscode.Disposable {
       })
     );
     this.ydoc.getMap("entries").observe(() => {
-      void this.applyManifest();
+      if (this.paused) {
+        return;
+      }
+      this.enqueueManifest();
     });
     this.ydoc.getMap("contents").observe((event) => {
       this.observeContents(event);
@@ -69,18 +77,25 @@ export class ProjectWorkspace implements vscode.Disposable {
   async seedFromDisk(): Promise<number> {
     const seeds = await collectWorkspaceSeeds(this.root, this.exclusions);
     importLocalTree(this.ydoc, seeds, this.exclusions);
-    this.remember(uniqueEntriesByPath(this.ydoc));
-    this.observeAllTexts();
-    await this.bindOpenDocuments();
+    await this.hydrateAll("host-seed");
     this.syncActiveEditor(vscode.window.activeTextEditor);
     return seeds.filter((seed) => seed.kind === "file" && !seed.omitted && !seed.binary)
       .length;
   }
 
   async materializeFromShared(): Promise<void> {
-    this.observeAllTexts();
-    await this.applyManifest();
-    await this.bindOpenDocuments();
+    const deadline = Date.now() + 2_000;
+    while (missingFileTexts(this.ydoc).length > 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const missing = missingFileTexts(this.ydoc);
+    if (missing.length > 0) {
+      trace({
+        event: "hydrate-missing-texts",
+        path: missing.join(",")
+      });
+    }
+    await this.hydrateAll("joiner-materialize");
     this.syncActiveEditor(vscode.window.activeTextEditor);
   }
 
@@ -117,72 +132,118 @@ export class ProjectWorkspace implements vscode.Disposable {
     }
   }
 
-  private async applyManifest(): Promise<void> {
-    if (this.disposed) {
-      return;
-    }
-    const next = uniqueEntriesByPath(this.ydoc);
-    const nextById = new Map(next.map((entry) => [entry.id, entry]));
-    const generation = ++this.applyGeneration;
+  private enqueueManifest(): void {
+    this.manifestChain = this.manifestChain
+      .then(() => this.applyManifest())
+      .catch((error) => {
+        console.error("[codesync] manifest apply failed", error);
+      });
+  }
+
+  private async hydrateAll(reason: string): Promise<void> {
+    this.paused = true;
     this.applyingRemote = true;
+    trace({ event: `hydrate-start:${reason}` });
     try {
-      for (const [id, previous] of this.known) {
-        if (nextById.has(id)) {
-          continue;
-        }
-        await this.deleteUri(this.uriFor(previous.path));
-      }
-      const ordered = [...next].sort(
-        (a, b) => a.path.split("/").length - b.path.split("/").length
-      );
-      for (const entry of ordered) {
-        const previous = this.known.get(entry.id);
-        const dest = this.uriFor(entry.path);
-        if (previous && previous.path !== entry.path) {
-          try {
-            await vscode.workspace.fs.rename(this.uriFor(previous.path), dest, {
-              overwrite: false
-            });
-          } catch {
-            await this.writeEntry(entry);
-          }
-        } else {
-          await this.writeEntry(entry);
-        }
-        if (previous && previous.path !== entry.path) {
-          this.rebind(entry.id, dest);
-        }
-      }
+      await this.applyActions(true);
       this.observeAllTexts();
       await this.bindOpenDocuments();
     } finally {
-      this.remember(next);
-      setTimeout(() => {
-        if (this.applyGeneration === generation) {
-          this.applyingRemote = false;
-        }
-      }, 250);
+      this.paused = false;
+      this.applyingRemote = false;
+      trace({ event: `hydrate-end:${reason}` });
     }
   }
 
-  private async writeEntry(entry: ProjectEntry): Promise<void> {
-    const uri = this.uriFor(entry.path);
-    if (entry.kind === "dir") {
+  private async applyManifest(): Promise<void> {
+    if (this.disposed || this.paused) {
+      return;
+    }
+    this.applyingRemote = true;
+    try {
+      await this.applyActions(false);
+      this.observeAllTexts();
+    } finally {
+      this.applyingRemote = false;
+    }
+  }
+
+  private async applyActions(initial: boolean): Promise<void> {
+    const next = uniqueEntriesByPath(this.ydoc);
+    const nextById = new Map(next.map((entry) => [entry.id, entry]));
+    for (const [id, previous] of this.known) {
+      if (nextById.has(id)) {
+        continue;
+      }
+      await this.deleteUri(this.uriFor(previous.path));
+    }
+
+    const openPaths = new Set<string>();
+    const localByPath = new Map<string, string>();
+    for (const document of vscode.workspace.textDocuments) {
+      const relative = this.relativePath(document.uri);
+      if (!relative) {
+        continue;
+      }
+      openPaths.add(relative);
+      localByPath.set(relative, document.getText());
+    }
+    const actions = planProjectMaterialize(this.ydoc, openPaths, localByPath);
+
+    for (const action of actions) {
+      const entry = action.fileId ? nextById.get(action.fileId) : undefined;
+      const previous = action.fileId ? this.known.get(action.fileId) : undefined;
+      if (previous && entry && previous.path !== entry.path) {
+        try {
+          await vscode.workspace.fs.rename(this.uriFor(previous.path), this.uriFor(entry.path), {
+            overwrite: false
+          });
+        } catch {
+          // Fall through to materialize at the destination.
+        }
+        this.rebind(entry.id, this.uriFor(entry.path));
+      }
+      await this.materializeAction(action, initial);
+    }
+
+    this.remember(next);
+  }
+
+  private async materializeAction(
+    action: ReturnType<typeof planProjectMaterialize>[number],
+    initial: boolean
+  ): Promise<void> {
+    const uri = this.uriFor(action.path);
+    const ytext = action.fileId ? getFileText(this.ydoc, action.fileId) : null;
+    const shared = ytext?.toString() ?? "";
+    const open = this.findOpenDocument(uri);
+
+    if (initial) {
+      trace({
+        event: "hydrate-file",
+        path: action.path,
+        fileId: action.fileId,
+        sharedLength: shared.length,
+        localLength: open?.getText().length ?? action.localLength,
+        action: open ? "apply-editor" : action.type
+      });
+    }
+
+    if (action.type === "create-dir") {
       await vscode.workspace.fs.createDirectory(uri);
       return;
     }
-    if (entry.binary || entry.omitted) {
+    if (action.type === "skip") {
       return;
     }
-    const ytext = getFileText(this.ydoc, entry.id);
-    const text = ytext?.toString() ?? "";
-    const open = this.findOpenDocument(uri);
     if (open) {
       await this.bindIfShared(open);
       return;
     }
-    await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(uri, ".."));
-    await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(text));
+    if (action.type === "write-disk" || action.type === "apply-editor") {
+      await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(uri, ".."));
+      await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(shared));
+    }
   }
 
   private async deleteUri(uri: vscode.Uri): Promise<void> {
@@ -229,10 +290,19 @@ export class ProjectWorkspace implements vscode.Disposable {
         return;
       }
       const entry = uniqueEntriesByPath(this.ydoc).find((item) => item.id === fileId);
-      if (!entry || this.bindings.has(fileId)) {
+      if (!entry || this.bindings.has(fileId) || this.ignoreLocalFs()) {
         return;
       }
-      void this.writeEntry(entry);
+      void this.materializeAction(
+        {
+          type: "write-disk",
+          path: entry.path,
+          fileId: entry.id,
+          sharedLength: getFileText(this.ydoc, entry.id)?.length ?? 0,
+          localLength: 0
+        },
+        false
+      );
     };
     text.observe(observer);
     this.textObservers.set(fileId, observer);
@@ -249,9 +319,9 @@ export class ProjectWorkspace implements vscode.Disposable {
   }
 
   private async bindOpenDocuments(): Promise<void> {
-    await Promise.all(
-      vscode.workspace.textDocuments.map((document) => this.bindIfShared(document))
-    );
+    for (const document of vscode.workspace.textDocuments) {
+      await this.bindIfShared(document);
+    }
   }
 
   private async bindIfShared(document: vscode.TextDocument): Promise<void> {
@@ -265,8 +335,21 @@ export class ProjectWorkspace implements vscode.Disposable {
     }
     const ytext = getFileText(this.ydoc, entry.id);
     if (!ytext) {
+      trace({
+        event: "bind-missing-text",
+        path: relative,
+        fileId: entry.id,
+        localLength: document.getText().length
+      });
       return;
     }
+    trace({
+      event: "bind",
+      path: relative,
+      fileId: entry.id,
+      sharedLength: ytext.length,
+      localLength: document.getText().length
+    });
     let binding = this.bindings.get(entry.id);
     if (!binding) {
       binding = new DocumentBinding(document.uri, this.ydoc, ytext);
@@ -294,8 +377,12 @@ export class ProjectWorkspace implements vscode.Disposable {
     );
   }
 
+  private ignoreLocalFs(): boolean {
+    return this.paused || this.applyingRemote || this.disposed;
+  }
+
   private onCreated(files: readonly vscode.Uri[]): void {
-    if (this.applyingRemote) {
+    if (this.ignoreLocalFs()) {
       return;
     }
     for (const uri of files) {
@@ -308,7 +395,7 @@ export class ProjectWorkspace implements vscode.Disposable {
   }
 
   private onDeleted(files: readonly vscode.Uri[]): void {
-    if (this.applyingRemote) {
+    if (this.ignoreLocalFs()) {
       return;
     }
     for (const uri of files) {
@@ -323,7 +410,7 @@ export class ProjectWorkspace implements vscode.Disposable {
   private onRenamed(
     files: readonly { oldUri: vscode.Uri; newUri: vscode.Uri }[]
   ): void {
-    if (this.applyingRemote) {
+    if (this.ignoreLocalFs()) {
       return;
     }
     for (const { oldUri, newUri } of files) {
@@ -409,7 +496,8 @@ export class ProjectWorkspace implements vscode.Disposable {
         return;
       }
       upsertFile(this.ydoc, relative, {
-        content: new TextDecoder().decode(raw)
+        content: new TextDecoder().decode(raw),
+        replace: false
       });
     } catch {
       // Ignore unreadable files.
@@ -501,4 +589,8 @@ async function walk(
     });
   }
   return seeds;
+}
+
+function trace(details: Parameters<typeof formatHydrationTrace>[0]): void {
+  console.log(formatHydrationTrace(details));
 }

@@ -616,7 +616,9 @@ Starting a project session scans the current workspace folder, shows a preview o
 
 Joining never silently overwrites a folder. If the destination already has files, CodeSync asks for confirmation. Matching shared paths are replaced with the current snapshot. **Unrelated local files are not deleted.**
 
-Late joiners receive the current Yjs state after the handshake. Stale local copies of shared paths yield to the shared snapshot, **including files that are already open in editor tabs** — the buffer is replaced; the joiner's leftover fixture text is not published into Yjs. Absolute paths are never used as identity; only workspace-relative POSIX paths are stored, and `../` traversal is rejected.
+Late joiners receive the current Yjs state after the handshake. After sync completes, CodeSync hydrates **every** shared text file in one sequential pass: open tabs get a WorkspaceEdit, closed files are written to disk. Joiner disk events cannot replace non-empty Y.Text. Concurrent `applyEdit` calls are queued so one file’s contents cannot land in another. Stale fixture buffers are not published into Yjs. Absolute paths are never used as identity; only workspace-relative POSIX paths are stored, and `../` traversal is rejected.
+
+Developer logs (no file bodies): `[codesync] hydrate-file path=src/utils.ts id=f-… sharedLen=… localLen=… action=write-disk`.
 
 Each text file is a top-level named `Y.Text` (`cs-file:<fileId>`), the same CRDT mechanism as single-file sessions, keyed by the stable file id rather than the path.
 

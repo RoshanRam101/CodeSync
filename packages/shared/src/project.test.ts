@@ -79,6 +79,13 @@ describe("project CRDT model", () => {
     expect(uniqueEntriesByPath(ydoc).filter((entry) => entry.path === "a.ts")).toHaveLength(1);
   });
 
+  it("does not let joiner disk bytes replace non-empty shared text", () => {
+    const ydoc = projectDoc();
+    const created = upsertFile(ydoc, "src/utils.ts", { content: "host" });
+    upsertFile(ydoc, "src/utils.ts", { content: "from-bob-disk", replace: false });
+    expect(getFileText(ydoc, created?.id ?? "")?.toString()).toBe("host");
+  });
+
   it("rejects a rename onto an occupied path", () => {
     const ydoc = projectDoc();
     upsertFile(ydoc, "a.ts", { content: "a" });

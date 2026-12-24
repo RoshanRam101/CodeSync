@@ -314,7 +314,14 @@ export function upsertDir(ydoc: Y.Doc, path: string): ProjectEntry | null {
 export function upsertFile(
   ydoc: Y.Doc,
   path: string,
-  options?: { content?: string; binary?: boolean; omitted?: boolean; id?: string }
+  options?: {
+    content?: string;
+    binary?: boolean;
+    omitted?: boolean;
+    id?: string;
+    /** When false, do not replace non-empty Y.Text with disk bytes. */
+    replace?: boolean;
+  }
 ): ProjectEntry | null {
   const normalized = normalizeRelativePath(path);
   if (!normalized) {
@@ -336,11 +343,16 @@ export function upsertFile(
   });
   if (!omitted) {
     const text = ensureFileText(ydoc, id);
-    const next = options?.content ?? "";
-    if (text.toString() !== next) {
-      text.delete(0, text.length);
-      if (next.length > 0) {
+    if (options?.content !== undefined) {
+      const next = options.content;
+      const replace = options.replace !== false;
+      if (text.length === 0 && next.length > 0) {
         text.insert(0, next);
+      } else if (replace && text.toString() !== next) {
+        text.delete(0, text.length);
+        if (next.length > 0) {
+          text.insert(0, next);
+        }
       }
     }
   }

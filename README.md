@@ -368,20 +368,31 @@ npm run dev:server
 
 The server listens on `ws://127.0.0.1:1234` and `http://127.0.0.1:1234/health`.
 
-### Manual test with two VS Code windows
+### Manual test with two editor windows
 
-1. Open this repository in VS Code / Cursor.
-2. Run **CodeSync: Two Editors** from the Run and Debug view (or start `npm run dev:server`, then launch **Extension Host A** and **Extension Host B**).
-3. In window A, open `shared.txt` and run **CodeSync: Start Collaboration Session**. Copy the session ID.
-4. In window B, open `shared.txt` and run **CodeSync: Join Collaboration Session**. Paste the session ID.
-5. Type in either editor. The other buffer should update in near real time.
-6. Close window A. Window B should keep working.
-7. Start A again, join the same session, and confirm B's edits appear.
+Cursor and Grok Build **cannot** run two Extension Development Host debug sessions at once. The `extensionHost` debugger reuses the current window and ignores `--user-data-dir`. Launch two **separate app processes** instead.
 
-Default display names and the server URL can be set in VS Code settings:
+1. Confirm the sync server is running (`http://127.0.0.1:1234/health`). If it is not: `npm run start:server`.
+2. In a repo terminal, run:
 
-- `codesync.displayName`
-- `codesync.serverUrl` (default `ws://127.0.0.1:1234`)
+   ```bash
+   npm run dev:hosts
+   ```
+
+   Or: **Run and Debug** (`⇧⌘D`) → **CodeSync: Two Independent Editors**.
+
+3. Two new editor windows should open: `workspace-a` (Roshan) and `workspace-b` (Bob). They use separate `--user-data-dir` and `--extensions-dir` folders under `.vscode-test-user-data/`.
+4. In window A, open `shared.txt`. Keep that tab open.
+5. Command Palette (`⇧⌘P`) → **CodeSync: Start Collaboration Session**. The session ID is copied. Status bar should show `CodeSync cs-…`.
+6. In window B, open `shared.txt`. Command Palette → **CodeSync: Join Collaboration Session** → paste the ID → **Join**.
+7. Type in A; B should update. Type in B; A should update.
+8. Edit different lines at the same time. Both buffers should converge.
+9. In A: **CodeSync: Leave Collaboration Session**. Keep typing in B.
+10. In A, join the same session ID again. A should catch up to B.
+
+Do **not** start **Extension Host A (single, debugger)** and **Extension Host B (single, debugger)** together. Those configs are only for debugging one client at a time.
+
+Fixture workspaces pre-set `codesync.displayName` to Roshan / Bob and `codesync.serverUrl` to `ws://127.0.0.1:1234`.
 
 ### Commands
 

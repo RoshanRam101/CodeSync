@@ -16,7 +16,10 @@
     "test:watch": "vitest",
     "dev:server": "npm run dev -w @codesync/sync-server",
     "start:server": "npm run start -w @codesync/sync-server",
-    "watch:extension": "npm run watch -w codesync"
+    "watch:extension": "npm run watch -w codesync",
+    "dev:hosts": "npm run build -w codesync && bash scripts/launch-two-hosts.sh",
+    "dev:host:a": "bash scripts/launch-extension-host.sh a",
+    "dev:host:b": "bash scripts/launch-extension-host.sh b"
   },
   "engines": {
     "node": ">=20"

@@ -5,8 +5,48 @@
       "label": "build-extension",
       "type": "shell",
       "command": "npm run build -w codesync",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
       "group": "build",
+      "presentation": {
+        "reveal": "silent",
+        "panel": "shared"
+      },
       "problemMatcher": []
+    },
+    {
+      "label": "CodeSync: Launch Two Independent Editors",
+      "type": "shell",
+      "command": "npm run dev:hosts",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated"
+      }
+    },
+    {
+      "label": "start-sync-server",
+      "type": "shell",
+      "command": "npm run dev:server",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "isBackground": true,
+      "problemMatcher": {
+        "owner": "codesync-server",
+        "pattern": {
+          "regexp": "^$"
+        },
+        "background": {
+          "activeOnStart": true,
+          "beginsPattern": ".",
+          "endsPattern": "listening on"
+        }
+      }
     }
   ]
 }

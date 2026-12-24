@@ -12,42 +12,54 @@
         "HOST": "127.0.0.1",
         "PORT": "1234"
       },
-      "console": "integratedTerminal"
+      "console": "integratedTerminal",
+      "skipFiles": ["<node_internals>/**"]
     },
     {
-      "name": "Extension Host A",
-      "type": "extensionHost",
+      "name": "CodeSync: Two Independent Editors",
+      "type": "node",
       "request": "launch",
-      "args": [
-        "--extensionDevelopmentPath=${workspaceFolder}/apps/vscode-extension",
-        "--user-data-dir=${workspaceFolder}/.vscode-test-user-data/host-a",
-        "${workspaceFolder}/fixtures/workspace-a"
-      ],
-      "outFiles": ["${workspaceFolder}/apps/vscode-extension/out/**/*.js"],
+      "runtimeExecutable": "/bin/bash",
+      "args": ["${workspaceFolder}/scripts/launch-two-hosts.sh"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
       "preLaunchTask": "build-extension"
     },
     {
-      "name": "Extension Host B",
+      "name": "Extension Host A (single, debugger)",
       "type": "extensionHost",
       "request": "launch",
+      "runtimeExecutable": "${execPath}",
       "args": [
+        "--new-window",
         "--extensionDevelopmentPath=${workspaceFolder}/apps/vscode-extension",
-        "--user-data-dir=${workspaceFolder}/.vscode-test-user-data/host-b",
+        "${workspaceFolder}/fixtures/workspace-a"
+      ],
+      "outFiles": ["${workspaceFolder}/apps/vscode-extension/out/**/*.js"],
+      "sourceMaps": true,
+      "preLaunchTask": "build-extension"
+    },
+    {
+      "name": "Extension Host B (single, debugger)",
+      "type": "extensionHost",
+      "request": "launch",
+      "runtimeExecutable": "${execPath}",
+      "args": [
+        "--new-window",
+        "--extensionDevelopmentPath=${workspaceFolder}/apps/vscode-extension",
         "${workspaceFolder}/fixtures/workspace-b"
       ],
       "outFiles": ["${workspaceFolder}/apps/vscode-extension/out/**/*.js"],
+      "sourceMaps": true,
       "preLaunchTask": "build-extension"
     }
   ],
   "compounds": [
     {
       "name": "CodeSync: Two Editors",
-      "configurations": [
-        "CodeSync Server",
-        "Extension Host A",
-        "Extension Host B"
-      ],
-      "stopAll": true
+      "configurations": ["CodeSync: Two Independent Editors"],
+      "preLaunchTask": "build-extension",
+      "stopAll": false
     }
   ]
 }

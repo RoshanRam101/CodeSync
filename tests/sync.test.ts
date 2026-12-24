@@ -136,6 +136,78 @@ describe("CodeSync synchronization server", () => {
     expect(aliceAgain.ytext.toString()).toBe(bob.ytext.toString());
   });
 
+  it("synchronizes rapid consecutive inserts", async () => {
+    const server = await start();
+    const room = "cs-rapid";
+    const alice = track(connectClient(server.url, room));
+    const bob = track(connectClient(server.url, room));
+    await waitForSync(alice.provider);
+    await waitForSync(bob.provider);
+
+    for (let i = 0; i < 20; i += 1) {
+      alice.ytext.insert(alice.ytext.length, `${i}`);
+    }
+
+    await waitForText(bob.ytext, alice.ytext.toString());
+    expect(bob.ytext.toString()).toBe(alice.ytext.toString());
+    expect(alice.ytext.toString()).toBe("012345678910111213141516171819");
+  });
+
+  it("synchronizes multiline insertions and deletions", async () => {
+    const server = await start();
+    const room = "cs-multiline";
+    const alice = track(connectClient(server.url, room));
+    const bob = track(connectClient(server.url, room));
+    await waitForSync(alice.provider);
+    await waitForSync(bob.provider);
+
+    alice.ytext.insert(0, "function main() {\n  return 1;\n}\n");
+    await waitForText(bob.ytext, "function main() {\n  return 1;\n}\n");
+
+    bob.ydoc.transact(() => {
+      bob.ytext.delete(18, 12);
+      bob.ytext.insert(18, "  return 2;\n");
+    });
+
+    await waitForText(alice.ytext, "function main() {\n  return 2;\n}\n");
+    expect(alice.ytext.toString()).toBe(bob.ytext.toString());
+  });
+
+  it("converges after an undo-shaped inverse edit", async () => {
+    const server = await start();
+    const room = "cs-undo";
+    const alice = track(connectClient(server.url, room));
+    const bob = track(connectClient(server.url, room));
+    await waitForSync(alice.provider);
+    await waitForSync(bob.provider);
+
+    alice.ytext.insert(0, "abc");
+    await waitForText(bob.ytext, "abc");
+    alice.ytext.insert(3, "XYZ");
+    await waitForText(bob.ytext, "abcXYZ");
+    alice.ytext.delete(3, 3);
+    await waitForText(bob.ytext, "abc");
+    expect(alice.ytext.toString()).toBe("abc");
+  });
+
+  it("replaces selected text on both clients", async () => {
+    const server = await start();
+    const room = "cs-replace";
+    const alice = track(connectClient(server.url, room));
+    const bob = track(connectClient(server.url, room));
+    await waitForSync(alice.provider);
+    await waitForSync(bob.provider);
+
+    alice.ytext.insert(0, "hello world");
+    await waitForText(bob.ytext, "hello world");
+    alice.ydoc.transact(() => {
+      alice.ytext.delete(6, 5);
+      alice.ytext.insert(6, "there");
+    });
+    await waitForText(bob.ytext, "hello there");
+    expect(alice.ytext.toString()).toBe("hello there");
+  });
+
   it("merges overlapping inserts at the same position consistently", async () => {
     const server = await start();
     const room = "cs-overlap";

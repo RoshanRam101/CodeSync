@@ -33,14 +33,21 @@ export class SessionController implements vscode.Disposable {
     this.disposables.push(
       vscode.workspace.onDidCloseTextDocument((document) => {
         if (
-          this.session &&
-          document.uri.toString() === this.session.documentUri.toString()
+          !this.session ||
+          document.uri.toString() !== this.session.documentUri.toString()
         ) {
-          void vscode.window.showInformationMessage(
-            "CodeSync left the session because the shared document was closed."
-          );
-          this.leave("Document closed");
+          return;
         }
+        const stillOpen = vscode.workspace.textDocuments.some(
+          (open) => open.uri.toString() === document.uri.toString()
+        );
+        if (stillOpen) {
+          return;
+        }
+        void vscode.window.showInformationMessage(
+          "CodeSync left the session because the shared document was closed."
+        );
+        this.leave("Document closed");
       })
     );
   }

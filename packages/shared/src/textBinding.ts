@@ -37,11 +37,16 @@ export function applyContentChangesToYText(
 
   ydoc.transact(() => {
     for (const change of ordered) {
-      if (change.rangeLength > 0) {
-        ytext.delete(change.rangeOffset, change.rangeLength);
+      const start = Math.max(0, Math.min(change.rangeOffset, ytext.length));
+      const deleteCount = Math.min(
+        Math.max(0, change.rangeLength),
+        ytext.length - start
+      );
+      if (deleteCount > 0) {
+        ytext.delete(start, deleteCount);
       }
       if (change.text.length > 0) {
-        ytext.insert(change.rangeOffset, change.text);
+        ytext.insert(start, change.text);
       }
     }
   }, LOCAL_ORIGIN);

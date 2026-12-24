@@ -67,6 +67,15 @@ describe("applyContentChangesToYText", () => {
     expect(ytext.toString()).toBe("bcdf");
   });
 
+  it("clamps out-of-range deletes instead of throwing", () => {
+    const { ydoc, ytext } = createDoc();
+    ytext.insert(0, "abc");
+    applyContentChangesToYText(ytext, ydoc, [
+      { rangeOffset: 10, rangeLength: 5, text: "z" }
+    ]);
+    expect(ytext.toString()).toBe("abcz");
+  });
+
   it("tags local editor transactions so they can be ignored by remote observers", () => {
     const { ydoc, ytext } = createDoc();
     let observedOrigin: unknown;
@@ -117,6 +126,23 @@ describe("yTextDeltaToReplaces", () => {
 
     expect(ytext.toString()).toBe("hello there");
     expect(replaces).toEqual([{ offset: 6, length: 5, text: "there" }]);
+  });
+
+  it("maps a multiline insert into one replacement", () => {
+    const { ydoc, ytext } = createDoc();
+    let replaces = yTextDeltaToReplaces([]);
+    ytext.observe((event, transaction) => {
+      if (isLocalOrigin(transaction.origin)) {
+        return;
+      }
+      replaces = yTextDeltaToReplaces(event.delta);
+    });
+    ydoc.transact(() => {
+      ytext.insert(0, "line 1\nline 2\n");
+    }, "remote");
+    expect(replaces).toEqual([
+      { offset: 0, length: 0, text: "line 1\nline 2\n" }
+    ]);
   });
 
   it("does not emit replaces for local-origin transactions", () => {

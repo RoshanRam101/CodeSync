@@ -9,17 +9,23 @@ import * as vscode from "vscode";
 import WebSocket from "ws";
 import { WebsocketProvider } from "y-websocket";
 import * as Y from "yjs";
-import { getServerUrl, presenceForName, resolveDisplayName } from "./config.js";
+import { CollaboratorsView } from "./collaboratorsView.js";
+import { getConfiguredDisplayName, getServerUrl, resolveDisplayName } from "./config.js";
 import { DocumentBinding } from "./documentBinding.js";
-import { StatusBarController } from "./statusBar.js";
+import { PresenceController } from "./presence.js";
+import { StatusBarController, type ConnectionStatus } from "./statusBar.js";
 
 interface ActiveSession {
   sessionId: string;
   serverUrl: string;
+  displayName: string;
   documentUri: vscode.Uri;
   ydoc: Y.Doc;
   provider: WebsocketProvider;
   binding: DocumentBinding;
+  presence: PresenceController;
+  syncedOnce: boolean;
+  connection: ConnectionStatus;
 }
 
 export class SessionController implements vscode.Disposable {
@@ -28,9 +34,24 @@ export class SessionController implements vscode.Disposable {
 
   constructor(
     private readonly context: vscode.ExtensionContext,
-    private readonly statusBar: StatusBarController
+    private readonly statusBar: StatusBarController,
+    private readonly collaboratorsView: CollaboratorsView
   ) {
     this.disposables.push(
+      vscode.workspace.onDidChangeConfiguration((event) => {
+        if (
+          !event.affectsConfiguration("codesync.displayName") ||
+          !this.session
+        ) {
+          return;
+        }
+        const configured = getConfiguredDisplayName();
+        if (configured) {
+          this.session.displayName = configured;
+          this.session.presence.setDisplayName(configured);
+          this.refreshPresenceUi();
+        }
+      }),
       vscode.workspace.onDidCloseTextDocument((document) => {
         if (
           !this.session ||
@@ -155,14 +176,17 @@ export class SessionController implements vscode.Disposable {
     const current = this.session;
     this.session = undefined;
     if (!current) {
-      this.statusBar.reset();
+      this.collaboratorsView.reset();
+      this.statusBar.reset("Session ended");
       return;
     }
 
+    current.presence.dispose();
     current.binding.dispose();
     current.provider.destroy();
     current.ydoc.destroy();
-    this.statusBar.reset();
+    this.collaboratorsView.reset();
+    this.statusBar.reset("Session ended");
     if (!reason) {
       await vscode.window.showInformationMessage(
         `Left CodeSync session ${current.sessionId}.`
@@ -220,34 +244,55 @@ export class SessionController implements vscode.Disposable {
       disableBc: true
     });
 
-    const presence = presenceForName(options.displayName);
-    provider.awareness.setLocalStateField("user", presence);
+    const presence = new PresenceController(
+      options.editor.document.uri,
+      ydoc,
+      ytext,
+      provider.awareness,
+      options.displayName,
+      () => this.refreshPresenceUi()
+    );
 
     this.session = {
       sessionId: options.sessionId,
       serverUrl,
+      displayName: options.displayName,
       documentUri: options.editor.document.uri,
       ydoc,
       provider,
-      binding
+      binding,
+      presence,
+      syncedOnce: false,
+      connection: "connecting"
     };
+
+    this.refreshPresenceUi();
 
     provider.on("status", (event: { status: string }) => {
       if (!this.session || this.session.provider !== provider) {
         return;
       }
       if (event.status === "connected") {
+        this.session.connection = "connected";
+        this.session.presence.setConnection("connected");
         this.statusBar.setState({
           status: "connected",
           sessionId: options.sessionId,
-          message: `Connected to ${serverUrl} as ${options.displayName}`
+          message: `Connected to ${serverUrl} as ${this.session.displayName}`
         });
+        this.refreshPresenceUi();
       } else if (event.status === "disconnected") {
+        const reconnecting = this.session.syncedOnce;
+        this.session.connection = reconnecting ? "reconnecting" : "connecting";
+        this.session.presence.setConnection("reconnecting");
         this.statusBar.setState({
-          status: "connecting",
+          status: this.session.connection,
           sessionId: options.sessionId,
-          message: "Disconnected — retrying"
+          message: reconnecting
+            ? "Reconnecting — waiting for the server"
+            : "Disconnected — retrying"
         });
+        this.refreshPresenceUi();
       }
     });
 
@@ -256,16 +301,25 @@ export class SessionController implements vscode.Disposable {
       if (options.seedIfEmpty) {
         await binding.afterInitialSync();
       }
+      if (!this.session || this.session.provider !== provider) {
+        return;
+      }
+      this.session.syncedOnce = true;
+      this.session.connection = "connected";
+      this.session.presence.setConnection("connected");
       this.statusBar.setState({
         status: "connected",
         sessionId: options.sessionId,
-        message: `Connected to ${serverUrl} as ${options.displayName}`
+        message: `Connected to ${serverUrl} as ${this.session.displayName}`
       });
+      this.refreshPresenceUi();
     } catch (error) {
+      presence.dispose();
       binding.dispose();
       provider.destroy();
       ydoc.destroy();
       this.session = undefined;
+      this.collaboratorsView.reset();
       this.statusBar.setState({
         status: "error",
         sessionId: options.sessionId,
@@ -275,6 +329,42 @@ export class SessionController implements vscode.Disposable {
         `CodeSync could not sync with ${serverUrl}. Is the server running? ${errorMessage(error)}`
       );
     }
+  }
+
+  private refreshPresenceUi(): void {
+    const current = this.session;
+    if (!current) {
+      this.collaboratorsView.reset();
+      return;
+    }
+    const remotes = current.presence.remoteCollaborators();
+    const local = current.presence.localIdentity();
+    const status = this.connectionStatus();
+    this.statusBar.setState({
+      collaboratorCount: status === "connected" ? 1 + remotes.length : 0,
+      message:
+        status === "connected"
+          ? `Connected as ${local.name}${
+              remotes.length > 0
+                ? ` · ${remotes.map((item) => item.user.name).join(", ")}`
+                : ""
+            }`
+          : undefined
+    });
+    this.collaboratorsView.setSnapshot({
+      sessionId: current.sessionId,
+      status,
+      localName: local.name,
+      localColor: local.color,
+      remotes
+    });
+  }
+
+  private connectionStatus(): ConnectionStatus {
+    if (!this.session) {
+      return "disconnected";
+    }
+    return this.session.connection;
   }
 }
 

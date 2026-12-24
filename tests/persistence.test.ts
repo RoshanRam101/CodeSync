@@ -2,7 +2,13 @@ import { execFile } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { planInitialSync, YTEXT_FIELD } from "@codesync/shared";
+import {
+  colorForCollaborator,
+  encodeCursor,
+  listCollaborators,
+  planInitialSync,
+  YTEXT_FIELD
+} from "@codesync/shared";
 import {
   MemoryDocumentStore,
   PostgresDocumentStore,
@@ -234,6 +240,48 @@ describe("PostgreSQL persistence", () => {
       "apply-shared"
     );
     expect(bob.ytext.toString()).toBe("shared-latest");
+  });
+
+  it("clears ephemeral awareness on restart while preserving the document", async () => {
+    const room = sessionId("aw-restart");
+    const server = await start();
+    const alice = track(connectClient(server.url, room));
+    await waitForSync(alice.provider);
+    alice.ytext.insert(0, "keep-me");
+    alice.provider.awareness.setLocalStateField("user", {
+      name: "Roshan",
+      color: colorForCollaborator("Roshan", alice.provider.awareness.clientID)
+    });
+    alice.provider.awareness.setLocalStateField(
+      "cursor",
+      encodeCursor(alice.ytext, 0, 3)
+    );
+    await waitUntilPersisted(server, room, "keep-me");
+    expect(server.getRoom(room)?.awareness.getStates().size).toBeGreaterThan(0);
+    alice.destroy();
+    clients.length = 0;
+    await server.close();
+    closeServer = undefined;
+
+    const restarted = await start();
+    const bob = track(connectClient(restarted.url, room));
+    await waitForSync(bob.provider);
+    await waitForText(bob.ytext, "keep-me");
+    const snapshot = await store.load(room);
+    expect(snapshot).not.toBeNull();
+    const restored = new Y.Doc();
+    if (snapshot) {
+      Y.applyUpdate(restored, snapshot);
+    }
+    expect(restored.getText(YTEXT_FIELD).toString()).toBe("keep-me");
+    expect(
+      listCollaborators(bob.provider.awareness.getStates(), bob.ydoc, {
+        excludeClientId: bob.provider.awareness.clientID
+      })
+    ).toEqual([]);
+    expect(restarted.getRoom(room)?.awareness.getStates().size ?? 0).toBeLessThanOrEqual(
+      1
+    );
   });
 
   it("merges genuine offline Yjs edits after reconnecting the same document", async () => {

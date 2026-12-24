@@ -14,6 +14,27 @@ export {
 } from "./protocol.js";
 
 export {
+  AWARENESS_THROTTLE_MS,
+  MAX_AWARENESS_UPDATE_BYTES,
+  MAX_DISPLAY_NAME_LENGTH,
+  buildLocalAwarenessState,
+  colorForCollaborator,
+  colorWithAlpha,
+  pickCollaboratorColor,
+  decodeCursor,
+  decodeRelativeIndex,
+  encodeCursor,
+  encodeRelativeIndex,
+  listCollaborators,
+  parseAwarenessState,
+  sanitizeColor,
+  sanitizeDisplayName,
+  type AwarenessUser,
+  type CollaboratorAwareness,
+  type EncodedCursor
+} from "./awareness.js";
+
+export {
   generateSessionId,
   isValidSessionId,
   normalizeSessionId,

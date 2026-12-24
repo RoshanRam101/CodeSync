@@ -1,4 +1,5 @@
 import {
+  MAX_AWARENESS_UPDATE_BYTES,
   MESSAGE_AWARENESS,
   MESSAGE_SYNC,
   YTEXT_FIELD
@@ -198,9 +199,13 @@ export class CollaborationRoom {
           break;
         }
         case MESSAGE_AWARENESS: {
+          const update = decoding.readVarUint8Array(decoder);
+          if (update.byteLength > MAX_AWARENESS_UPDATE_BYTES) {
+            break;
+          }
           awarenessProtocol.applyAwarenessUpdate(
             this.awareness,
-            decoding.readVarUint8Array(decoder),
+            update,
             socket
           );
           break;

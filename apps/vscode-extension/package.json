@@ -34,6 +34,29 @@
         "title": "CodeSync: Copy Session ID"
       }
     ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "codesync",
+          "title": "CodeSync",
+          "icon": "media/codesync.svg"
+        }
+      ]
+    },
+    "views": {
+      "codesync": [
+        {
+          "id": "codesync.collaborators",
+          "name": "Collaborators"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "codesync.collaborators",
+        "contents": "Start or join a CodeSync session to see who is editing.\n[Start Session](command:codesync.startSession)\n[Join Session](command:codesync.joinSession)"
+      }
+    ],
     "configuration": {
       "title": "CodeSync",
       "properties": {

@@ -1,14 +1,21 @@
 import * as vscode from "vscode";
+import { CollaboratorsView } from "./collaboratorsView.js";
 import { SessionController } from "./session.js";
 import { StatusBarController } from "./statusBar.js";
 
 export function activate(context: vscode.ExtensionContext): void {
   const statusBar = new StatusBarController();
-  const sessions = new SessionController(context, statusBar);
+  const collaboratorsView = new CollaboratorsView();
+  const sessions = new SessionController(context, statusBar, collaboratorsView);
 
   context.subscriptions.push(
     statusBar,
+    collaboratorsView,
     sessions,
+    vscode.window.registerTreeDataProvider(
+      "codesync.collaborators",
+      collaboratorsView
+    ),
     vscode.commands.registerCommand("codesync.startSession", () =>
       sessions.start()
     ),

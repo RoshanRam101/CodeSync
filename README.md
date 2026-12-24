@@ -274,10 +274,10 @@ While a device is offline, its local files cannot be updated remotely. CodeSync 
 - [x] Synchronize returning clients without overwriting newer changes
 
 ### Phase 4 — Collaborative User Experience
-- [ ] Display collaborator names and assigned colors
-- [ ] Render remote cursors and selections
-- [ ] Implement session creation and joining
-- [ ] Display live connection and synchronization status
+- [x] Display collaborator names and assigned colors
+- [x] Render remote cursors and selections
+- [x] Implement session creation and joining
+- [x] Display live connection and synchronization status
 
 ### Phase 5 — Project-Wide Synchronization
 - [ ] Support multiple shared files
@@ -304,19 +304,21 @@ While a device is offline, its local files cannot be updated remotely. CodeSync 
 
 ## Project Status
 
-**Status: Milestone 2 complete (PostgreSQL persistence and restart recovery)**
+**Status: Milestone 3 complete (live cursors, selections, and presence)**
 
-The repository now contains a durable local prototype:
+The repository now contains a durable local prototype with collaborator awareness:
 
 - TypeScript monorepo with a VS Code extension, Yjs WebSocket server, and shared libraries
 - Real-time collaborative editing of one selected file
 - Concurrent inserts/deletes that converge via Yjs CRDTs
 - Host-independent sessions backed by PostgreSQL
 - Server restart recovery from persisted Yjs binary state
+- Named collaborators, remote carets, and selection highlights
+- Status bar and Collaborators view for connection and presence
 - Offline Yjs edits that merge on reconnect while a session stays open
-- Automated protocol tests plus PostgreSQL integration tests
+- Automated protocol, persistence, and awareness tests
 
-Not in Milestone 2: named remote cursors, multi-file workspaces, protected editing, authentication, or cloud hosting.
+Not in Milestone 3: multi-file workspaces, protected editing, authentication, or cloud hosting.
 
 ---
 
@@ -325,7 +327,7 @@ Not in Milestone 2: named remote cursors, multi-file workspaces, protected editi
 ```text
 CodeSync/
 ├── apps/
-│   ├── vscode-extension/   # VS Code client: commands, editor binding, status
+│   ├── vscode-extension/   # VS Code client: commands, binding, presence, status
 │   └── sync-server/        # Host-independent Yjs WebSocket server
 │       ├── migrations/     # PostgreSQL schema
 │       └── src/            # rooms, stores, CLI
@@ -413,6 +415,64 @@ Leaving a session destroys the local `Y.Doc`. File-only edits made after Leave a
 
 ---
 
+## Milestone 3 Architecture
+
+```text
+VS Code A  --Yjs sync + awareness-->  Sync Server  --broadcast-->  VS Code B
+              |                         |
+              |                         +-- document snapshots --> PostgreSQL
+              |                         +-- awareness is in-memory only
+              v
+     decorations: caret, name label, selection highlight
+     Collaborators view + status bar
+```
+
+Awareness uses the existing y-websocket `MESSAGE_AWARENESS` channel (`y-protocols/awareness`). There is no second WebSocket server.
+
+Each client publishes:
+
+```text
+{
+  user: { name, color },
+  cursor: { anchor: relativePosition, head: relativePosition } | null
+}
+```
+
+Cursor and selection are **Yjs relative positions** encoded as byte arrays, not raw `{line,character}` offsets, so they stay anchored when someone else inserts or deletes text.
+
+Awareness is **ephemeral**:
+
+- It is never written to PostgreSQL.
+- Disconnect removes that client's awareness ids on the server.
+- A server restart restores the document from Postgres and starts with an empty awareness map. Reconnecting clients republish their own state.
+
+### Display names and colors
+
+Set `codesync.displayName` in workspace or user settings. Fixture workspaces default to Roshan / Bob for local two-window testing; those names are not hardcoded in production code.
+
+If the setting is empty, CodeSync prompts on start/join and remembers the answer in extension global state. Changing `codesync.displayName` updates awareness without restarting the server.
+
+Color is derived from `name + clientId` so two people named Bob still get distinct colors. Colors stay stable for the life of that client's `Y.Doc`. Incoming names and colors are sanitized (max 32 characters, `#rrggbb` only). Invalid payloads are ignored rather than rendered.
+
+### Presence UI
+
+- **Editor:** remote caret (colored bar), name label as a decoration (not file text), translucent selection highlight, overview-ruler mark.
+- **Status bar:** connecting, reconnecting, connected (with collaborator count), error, session ended / idle.
+- **CodeSync activity bar → Collaborators:** session status, local user marked “you”, remote names. While reconnecting, remotes are cleared so stale users are not shown as online.
+
+The local user is never drawn as a remote cursor.
+
+### Reconnection
+
+| Event | Presence | Document |
+| --- | --- | --- |
+| WebSocket drop, session still open | Status becomes Reconnecting; remote decorations clear | Local `Y.Doc` kept |
+| Server comes back | Awareness republished; remotes reappear | CRDT merge / Postgres restore |
+| Leave Session | Local awareness removed; others see the user vanish | Document remains on the server |
+| Server process restart | All awareness gone until clients reconnect | Restored from PostgreSQL |
+
+---
+
 ## Local Development
 
 Requirements: Node.js 20+, npm, and Docker Desktop (for PostgreSQL).
@@ -448,8 +508,10 @@ Cursor and Grok Build **cannot** run two Extension Development Host debug sessio
 6. In window B, open `shared.txt`. Command Palette → **CodeSync: Join Collaboration Session** → paste the ID → **Join**.
 7. Type in A; B should update. Type in B; A should update.
 8. Edit different lines at the same time. Both buffers should converge.
-9. In A: **CodeSync: Leave Collaboration Session**. Keep typing in B.
-10. In A, join the same session ID again. A should catch up to B.
+9. Move the caret in A; B should show a named Roshan cursor. Select text in B; A should show Bob's highlight.
+10. Open the **CodeSync** activity bar. Both names should appear. Status bar count should be `· 2`.
+11. In A: **CodeSync: Leave Collaboration Session**. B should drop Roshan from Collaborators. Keep typing in B.
+12. In A, join the same session ID again. A should catch up to B and presence should return.
 
 Do **not** start **Extension Host A (single, debugger)** and **Extension Host B (single, debugger)** together. Those configs are only for debugging one client at a time.
 
@@ -470,7 +532,19 @@ This is the Milestone 2 GUI check. Do not skip recording the session ID.
 9. Both windows: join the **same** session ID. Open `shared.txt` first.
 10. Both editors should show the distinctive string from step 5. Continue editing; both sides should still converge.
 
-Automated coverage for restart, stale-file rejoin, and offline Yjs merge lives in `tests/persistence.test.ts`. The GUI steps above were **not** claimed as passed by the Milestone 2 implementation work; run them locally to confirm the editor hosts.
+Automated coverage for restart, stale-file rejoin, and offline Yjs merge lives in `tests/persistence.test.ts`. Awareness protocol coverage is in `tests/awareness.test.ts`. The GUI steps were **not** claimed as passed by this implementation work; run them locally to confirm the editor hosts.
+
+### Live cursors and presence (manual)
+
+1. `npm run db:up` then `npm run start:server`.
+2. `npm run dev:hosts` — open `shared.txt` in both windows.
+3. Create and join the same session.
+4. Confirm **Collaborators** lists Roshan (you) and Bob, and the other window shows the inverse.
+5. Move Roshan's caret; Bob's editor should show a named cursor. Reverse the check.
+6. Select several lines in either editor; the other should show a matching-colored highlight.
+7. Leave from one window; the remaining window should drop that collaborator immediately.
+8. Rejoin; presence and cursors should return without restarting the extension.
+9. Restart only the sync server. Shared text should still be there after rejoin. Cursors return only after both clients are connected again.
 
 ### Docker Compose and persistence commands
 
@@ -482,7 +556,7 @@ Automated coverage for restart, stale-file rejoin, and offline Yjs merge lives i
 | `npm run start:server` | Start the sync server once |
 | `Ctrl+C` | Stop the sync server; waits for outstanding persists |
 | `npm run db:down` | Stop the Postgres container **without** deleting the volume |
-| `npm test` | Milestone 1 protocol tests plus PostgreSQL integration tests |
+| `npm test` | Protocol, awareness, and PostgreSQL integration tests |
 | `npm run db:psql` | Inspect rows: `\dt` then `SELECT session_id, length(yjs_state), left(content_preview, 80), updated_at FROM sessions;` |
 | `docker compose down -v` | Manual cleanup only: deletes `codesync-pgdata`. Never run this from scripts. |
 
@@ -499,10 +573,13 @@ Restarting only the Node server must not wipe sessions. Restarting the Postgres 
 
 ---
 
-## Known Limitations (Milestone 2)
+## Known Limitations (Milestone 3)
 
 - One shared document per session. Project-wide file trees are Milestone 4.
-- No remote cursor or selection decorations yet (Milestone 3).
+- Only the primary VS Code selection is published (multi-cursor extras are ignored).
+- Awareness is not durable. A server restart briefly shows no remote collaborators until clients reconnect.
+- Name labels are decoration overlays. They can overlap dense text and are not a separate UI widget.
+- Display-name changes apply to awareness immediately but do not rewrite the assigned color until the client starts a new `Y.Doc` (leave and rejoin).
 - The y-websocket protocol has no durable client ack. Originator-local edits can be lost if the server dies before PostgreSQL commits **and** the client then destroys its `Y.Doc`.
 - After a persist failure, other clients do not receive the update until a later successful save. The in-memory room may be ahead of PostgreSQL until that retry.
 - If PostgreSQL goes down after the server has already started, existing rooms keep serving in-memory state; new persists fail closed (no broadcast). New rooms cannot be restored.

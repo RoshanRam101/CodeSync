@@ -82,6 +82,17 @@ export async function waitFor(
   throw new Error(message);
 }
 
+export async function waitForConnected(
+  provider: WebsocketProvider,
+  timeoutMs = 8_000
+): Promise<void> {
+  await waitFor(
+    () => Boolean((provider as unknown as { wsconnected?: boolean }).wsconnected),
+    timeoutMs,
+    "Timed out waiting for WebSocket to connect"
+  );
+}
+
 export async function waitForText(
   ytext: Y.Text,
   expected: string,

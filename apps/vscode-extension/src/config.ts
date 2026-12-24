@@ -1,8 +1,4 @@
-import {
-  DEFAULT_WS_URL,
-  colorForName,
-  type CollaboratorPresence
-} from "@codesync/shared";
+import { DEFAULT_WS_URL } from "@codesync/shared";
 import * as vscode from "vscode";
 
 export function getServerUrl(): string {
@@ -46,13 +42,6 @@ export async function resolveDisplayName(
   const trimmed = name.trim();
   await context.globalState.update("codesync.displayName", trimmed);
   return trimmed;
-}
-
-export function presenceForName(name: string): CollaboratorPresence {
-  return {
-    name,
-    color: colorForName(name)
-  };
 }
 
 function guessUserName(): string {

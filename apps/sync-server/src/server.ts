@@ -7,40 +7,67 @@ import {
 import http from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
 import { CollaborationRoom } from "./room.js";
+import type { DocumentStore } from "./store.js";
 
 const PING_INTERVAL_MS = 30_000;
 
 export interface SyncServerOptions {
   host?: string;
   port?: number;
+  store: DocumentStore;
 }
 
 export interface SyncServer {
   readonly host: string;
   readonly port: number;
   readonly url: string;
+  readonly store: DocumentStore;
   close(): Promise<void>;
   getRoom(name: string): CollaborationRoom | undefined;
   listRooms(): ReturnType<CollaborationRoom["stats"]>[];
 }
 
 export async function startSyncServer(
-  options: SyncServerOptions = {}
+  options: SyncServerOptions
 ): Promise<SyncServer> {
+  if (!options.store) {
+    throw new Error("A DocumentStore is required. Production must use PostgreSQL.");
+  }
+
+  const store = options.store;
+  await store.ping();
+
   const host = options.host ?? DEFAULT_HOST;
   const requestedPort = options.port ?? DEFAULT_PORT;
   const rooms = new Map<string, CollaborationRoom>();
+  const loading = new Map<string, Promise<CollaborationRoom>>();
   const pingTimers = new Map<WebSocket, NodeJS.Timeout>();
 
   const httpServer = http.createServer((req, res) => {
     if (req.url === "/health") {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          ok: true,
-          rooms: [...rooms.values()].map((room) => room.stats())
-        })
-      );
+      void (async () => {
+        try {
+          await store.ping();
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              persistence: store.kind,
+              database: "connected",
+              rooms: [...rooms.values()].map((room) => room.stats())
+            })
+          );
+        } catch {
+          res.writeHead(503, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              persistence: store.kind,
+              database: "unavailable"
+            })
+          );
+        }
+      })();
       return;
     }
 
@@ -58,18 +85,32 @@ export async function startSyncServer(
       return;
     }
 
-    wss.handleUpgrade(request, socket, head, (ws) => {
-      wss.emit("connection", ws, request, roomName);
-    });
+    void (async () => {
+      try {
+        const room = await getOrCreateRoom(rooms, loading, roomName, store);
+        wss.handleUpgrade(request, socket, head, (ws) => {
+          wss.emit("connection", ws, request, room);
+        });
+      } catch (error) {
+        console.error(`[codesync] failed to restore room ${roomName}`, error);
+        try {
+          socket.write(
+            "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"
+          );
+        } catch {
+          // Socket may already be gone.
+        }
+        socket.destroy();
+      }
+    })();
   });
 
   wss.on(
     "connection",
-    (socket: WebSocket, _request: http.IncomingMessage, roomName: string) => {
-      const room = getOrCreateRoom(rooms, roomName);
+    (socket: WebSocket, _request: http.IncomingMessage, room: CollaborationRoom) => {
       room.addConnection(socket);
       console.log(
-        `[codesync] connected room=${roomName} clients=${room.connectionCount}`
+        `[codesync] connected room=${room.name} clients=${room.connectionCount}`
       );
 
       let alive = true;
@@ -92,7 +133,7 @@ export async function startSyncServer(
         pingTimers.delete(socket);
         room.removeConnection(socket);
         console.log(
-          `[codesync] disconnected room=${roomName} clients=${room.connectionCount}`
+          `[codesync] disconnected room=${room.name} clients=${room.connectionCount}`
         );
       });
     }
@@ -108,6 +149,7 @@ export async function startSyncServer(
     host: address.address,
     port: address.port,
     url: `ws://${host}:${address.port}`,
+    store,
     getRoom: (name) => rooms.get(name),
     listRooms: () => [...rooms.values()].map((room) => room.stats()),
     close: async () => {
@@ -115,30 +157,46 @@ export async function startSyncServer(
         clearInterval(timer);
       }
       pingTimers.clear();
-      for (const room of rooms.values()) {
-        room.destroy();
-      }
+      await Promise.all([...rooms.values()].map((room) => room.destroy()));
       rooms.clear();
+      loading.clear();
       await closeWebSocketServer(wss);
       await closeHttpServer(httpServer);
     }
   };
 
-  console.log(`[codesync] listening on ${server.url}`);
+  console.log(
+    `[codesync] listening on ${server.url} persistence=${store.kind}`
+  );
   return server;
 }
 
 function getOrCreateRoom(
   rooms: Map<string, CollaborationRoom>,
-  name: string
-): CollaborationRoom {
+  loading: Map<string, Promise<CollaborationRoom>>,
+  name: string,
+  store: DocumentStore
+): Promise<CollaborationRoom> {
   const existing = rooms.get(name);
   if (existing) {
-    return existing;
+    return Promise.resolve(existing);
   }
-  const room = new CollaborationRoom(name);
-  rooms.set(name, room);
-  return room;
+  const inFlight = loading.get(name);
+  if (inFlight) {
+    return inFlight;
+  }
+  const promise = CollaborationRoom.restore(name, store)
+    .then((room) => {
+      rooms.set(name, room);
+      loading.delete(name);
+      return room;
+    })
+    .catch((error) => {
+      loading.delete(name);
+      throw error;
+    });
+  loading.set(name, promise);
+  return promise;
 }
 
 function roomNameFromUrl(url: string | undefined): string | null {

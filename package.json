@@ -19,7 +19,11 @@
     "watch:extension": "npm run watch -w codesync",
     "dev:hosts": "npm run build -w codesync && bash scripts/launch-two-hosts.sh",
     "dev:host:a": "bash scripts/launch-extension-host.sh a",
-    "dev:host:b": "bash scripts/launch-extension-host.sh b"
+    "dev:host:b": "bash scripts/launch-extension-host.sh b",
+    "db:up": "docker compose up -d postgres",
+    "db:down": "docker compose down",
+    "db:migrate": "npm run migrate -w @codesync/sync-server",
+    "db:psql": "docker compose exec postgres psql -U codesync -d codesync"
   },
   "engines": {
     "node": ">=20"

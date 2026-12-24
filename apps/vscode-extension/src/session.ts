@@ -204,6 +204,10 @@ export class SessionController implements vscode.Disposable {
     const ydoc = new Y.Doc();
     const ytext = ydoc.getText(YTEXT_FIELD);
     const binding = new DocumentBinding(options.editor.document.uri, ydoc, ytext);
+    // The Y.Doc lives until leave(). A dropped WebSocket does not destroy it,
+    // so local edits made while disconnected remain CRDT operations and merge
+    // on reconnect. Leave + rejoin is a new Y.Doc; stale file text then yields
+    // to persisted shared state instead of being merged.
 
     this.statusBar.setState({
       status: "connecting",

@@ -41,6 +41,11 @@ export class DocumentBinding implements vscode.Disposable {
   /**
    * After the Yjs WebSocket handshake finishes, either seed the empty
    * shared document or replace the local buffer with authoritative state.
+   *
+   * Rejoin with a stale file uses this policy: persisted shared Yjs
+   * state wins. Genuine unsynchronized Yjs edits are a different case —
+   * they live on the local Y.Doc while the session stays open, including
+   * while the WebSocket is down, and merge through CRDT sync on reconnect.
    */
   async afterInitialSync(): Promise<void> {
     if (this.disposed) {

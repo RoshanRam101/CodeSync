@@ -12,10 +12,11 @@ export interface TestClient {
 
 export function connectClient(
   serverUrl: string,
-  roomName: string
+  roomName: string,
+  existing?: { ydoc: Y.Doc; ytext: Y.Text }
 ): TestClient {
-  const ydoc = new Y.Doc();
-  const ytext = ydoc.getText(YTEXT_FIELD);
+  const ydoc = existing?.ydoc ?? new Y.Doc();
+  const ytext = existing?.ytext ?? ydoc.getText(YTEXT_FIELD);
   const provider = new WebsocketProvider(serverUrl, roomName, ydoc, {
     WebSocketPolyfill: WebSocket as unknown as typeof globalThis.WebSocket,
     disableBc: true,
@@ -67,13 +68,13 @@ export function waitForSync(
 }
 
 export async function waitFor(
-  predicate: () => boolean,
+  predicate: () => boolean | Promise<boolean>,
   timeoutMs = 8_000,
   message = "Timed out waiting for condition"
 ): Promise<void> {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
-    if (predicate()) {
+    if (await predicate()) {
       return;
     }
     await new Promise((resolve) => setTimeout(resolve, 25));

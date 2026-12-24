@@ -7,17 +7,21 @@
   "scripts": {
     "dev": "tsx watch src/cli.ts",
     "start": "tsx src/cli.ts",
+    "migrate": "tsx src/migrate.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "build": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
     "@codesync/shared": "0.1.0",
+    "dotenv": "^16.4.7",
     "lib0": "^0.2.99",
+    "pg": "^8.13.1",
     "ws": "^8.18.0",
     "y-protocols": "^1.0.6",
     "yjs": "^13.6.21"
   },
   "devDependencies": {
+    "@types/pg": "^8.11.10",
     "@types/ws": "^8.5.13"
   }
 }

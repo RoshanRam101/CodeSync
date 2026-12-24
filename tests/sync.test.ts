@@ -1,5 +1,5 @@
 import { planInitialSync } from "@codesync/shared";
-import { startSyncServer } from "@codesync/sync-server";
+import { MemoryDocumentStore, startSyncServer } from "@codesync/sync-server";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   connectClient,
@@ -24,7 +24,11 @@ describe("CodeSync synchronization server", () => {
   });
 
   async function start() {
-    const server = await startSyncServer({ host: "127.0.0.1", port: 0 });
+    const server = await startSyncServer({
+      host: "127.0.0.1",
+      port: 0,
+      store: new MemoryDocumentStore()
+    });
     closeServer = () => server.close();
     return server;
   }
@@ -38,8 +42,12 @@ describe("CodeSync synchronization server", () => {
     const server = await start();
     const response = await fetch(`http://127.0.0.1:${server.port}/health`);
     expect(response.ok).toBe(true);
-    const body = (await response.json()) as { ok: boolean };
+    const body = (await response.json()) as {
+      ok: boolean;
+      persistence: string;
+    };
     expect(body.ok).toBe(true);
+    expect(body.persistence).toBe("memory");
   });
 
   it("synchronizes concurrent edits until both clients converge", async () => {

@@ -9,6 +9,7 @@ import { WebSocket, type RawData } from "ws";
 import * as awarenessProtocol from "y-protocols/awareness";
 import * as syncProtocol from "y-protocols/sync";
 import * as Y from "yjs";
+import { RESTORE_ORIGIN, type DocumentStore } from "./store.js";
 
 const WS_CONNECTING = 0;
 const WS_OPEN = 1;
@@ -19,24 +20,49 @@ export interface RoomStats {
   documentLength: number;
 }
 
+interface PendingBroadcast {
+  update: Uint8Array;
+  origin: unknown;
+}
+
 /**
- * In-memory collaboration room.
+ * Collaboration room with durable Yjs snapshots.
  *
- * Documents stay alive after the last client disconnects so remaining
- * work is not tied to any developer's laptop. Milestone 2 will persist
- * this state to PostgreSQL; until then a server restart still loses it.
+ * Updates are applied to the in-memory Y.Doc, persisted to the document
+ * store, then broadcast. Other clients therefore only receive an update
+ * after PostgreSQL (or the test store) has accepted it.
  */
 export class CollaborationRoom {
   readonly doc: Y.Doc;
   readonly awareness: awarenessProtocol.Awareness;
   readonly connections = new Map<WebSocket, Set<number>>();
+  private restored = false;
+  private destroyed = false;
+  private persistChain: Promise<void> = Promise.resolve();
+  private pendingBroadcasts: PendingBroadcast[] = [];
 
-  constructor(readonly name: string) {
+  private constructor(
+    readonly name: string,
+    private readonly store: DocumentStore
+  ) {
     this.doc = new Y.Doc();
     this.awareness = new awarenessProtocol.Awareness(this.doc);
     this.awareness.setLocalState(null);
     this.doc.on("update", this.handleDocUpdate);
     this.awareness.on("update", this.handleAwarenessUpdate);
+  }
+
+  static async restore(
+    name: string,
+    store: DocumentStore
+  ): Promise<CollaborationRoom> {
+    const room = new CollaborationRoom(name, store);
+    const snapshot = await store.load(name);
+    if (snapshot && snapshot.byteLength > 0) {
+      Y.applyUpdate(room.doc, snapshot, RESTORE_ORIGIN);
+    }
+    room.restored = true;
+    return room;
   }
 
   get connectionCount(): number {
@@ -52,6 +78,9 @@ export class CollaborationRoom {
   }
 
   addConnection(socket: WebSocket): void {
+    if (!this.restored) {
+      throw new Error(`Room ${this.name} is not restored`);
+    }
     this.connections.set(socket, new Set());
     socket.binaryType = "arraybuffer";
     socket.on("message", (data) => {
@@ -76,7 +105,16 @@ export class CollaborationRoom {
     }
   }
 
-  destroy(): void {
+  async waitForIdle(): Promise<void> {
+    await this.persistChain.catch(() => undefined);
+    if (this.pendingBroadcasts.length > 0) {
+      await this.flushPersist().catch(() => undefined);
+    }
+  }
+
+  async destroy(): Promise<void> {
+    this.destroyed = true;
+    await this.waitForIdle();
     this.doc.off("update", this.handleDocUpdate);
     this.awareness.off("update", this.handleAwarenessUpdate);
     for (const socket of this.connections.keys()) {
@@ -87,11 +125,38 @@ export class CollaborationRoom {
   }
 
   private handleDocUpdate = (update: Uint8Array, origin: unknown): void => {
-    const encoder = encoding.createEncoder();
-    encoding.writeVarUint(encoder, MESSAGE_SYNC);
-    syncProtocol.writeUpdate(encoder, update);
-    this.broadcast(encoding.toUint8Array(encoder), origin);
+    if (origin === RESTORE_ORIGIN || this.destroyed || !this.restored) {
+      return;
+    }
+    this.pendingBroadcasts.push({ update, origin });
+    this.persistChain = this.persistChain
+      .then(() => this.flushPersist())
+      .catch((error) => {
+        console.error(`[codesync] persist failed room=${this.name}`, error);
+      });
   };
+
+  private async flushPersist(): Promise<void> {
+    if (this.pendingBroadcasts.length === 0 || this.destroyed) {
+      return;
+    }
+    const batch = this.pendingBroadcasts;
+    this.pendingBroadcasts = [];
+    try {
+      const snapshot = Y.encodeStateAsUpdate(this.doc);
+      await this.store.save(
+        this.name,
+        snapshot,
+        this.doc.getText(YTEXT_FIELD).toString()
+      );
+      for (const item of batch) {
+        this.broadcast(encodeSyncUpdate(item.update), item.origin);
+      }
+    } catch (error) {
+      this.pendingBroadcasts = [...batch, ...this.pendingBroadcasts];
+      throw error;
+    }
+  }
 
   private handleAwarenessUpdate = (
     {
@@ -179,6 +244,13 @@ export class CollaborationRoom {
       }
     }
   }
+}
+
+function encodeSyncUpdate(update: Uint8Array): Uint8Array {
+  const encoder = encoding.createEncoder();
+  encoding.writeVarUint(encoder, MESSAGE_SYNC);
+  syncProtocol.writeUpdate(encoder, update);
+  return encoding.toUint8Array(encoder);
 }
 
 export function send(socket: WebSocket, message: Uint8Array): void {

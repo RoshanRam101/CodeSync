@@ -147,27 +147,28 @@ Responsibilities:
 
 ### Synchronization Server
 
-**Technologies:** Node.js, TypeScript, WebSockets, Yjs
+**Technologies:** Node.js, TypeScript, WebSockets, Yjs, PostgreSQL (`pg`)
 
 Responsibilities:
 
 - Maintain shared collaborative document state
-- Receive and distribute document updates
+- Persist Yjs binary snapshots before broadcasting updates
+- Restore rooms from PostgreSQL before accepting clients
 - Synchronize concurrent edits using CRDT operations
 - Manage active collaboration sessions
 - Track connected users and collaboration presence
-- Restore document state after reconnects
+- Recover document state after server restarts and client reconnects
 
 ### Persistence Layer
 
-**Technologies:** PostgreSQL
+**Technologies:** PostgreSQL 16, Docker Compose (local development)
 
 Responsibilities:
 
-- Store workspace and session metadata
-- Persist shared document state and synchronization updates
-- Maintain user and workspace relationships
-- Support recovery after server restarts
+- Store each session's Yjs document as binary `BYTEA` state
+- Reconstruct an accurate `Y.Doc` after process restart
+- Fail clearly when the database is unavailable (no silent in-memory fallback in production)
+- Keep a derived text preview for inspection only — not the source of truth
 
 ### Infrastructure
 
@@ -239,6 +240,7 @@ While a device is offline, its local files cannot be updated remotely. CodeSync 
 - Node.js
 - TypeScript
 - Yjs Synchronization Server
+- `pg` (PostgreSQL client)
 
 ### Database
 - PostgreSQL
@@ -266,10 +268,10 @@ While a device is offline, its local files cannot be updated remotely. CodeSync 
 - [x] Verify document convergence across clients
 
 ### Phase 3 — Persistent Collaboration
-- [ ] Implement server-side document persistence
-- [ ] Restore document state after server restarts
-- [ ] Support independent collaborator disconnections
-- [ ] Synchronize returning clients without overwriting newer changes
+- [x] Implement server-side document persistence
+- [x] Restore document state after server restarts
+- [x] Support independent collaborator disconnections
+- [x] Synchronize returning clients without overwriting newer changes
 
 ### Phase 4 — Collaborative User Experience
 - [ ] Display collaborator names and assigned colors
@@ -302,17 +304,19 @@ While a device is offline, its local files cannot be updated remotely. CodeSync 
 
 ## Project Status
 
-**Status: Milestone 1 complete (foundation and live editing)**
+**Status: Milestone 2 complete (PostgreSQL persistence and restart recovery)**
 
-The repository now contains a working local prototype:
+The repository now contains a durable local prototype:
 
 - TypeScript monorepo with a VS Code extension, Yjs WebSocket server, and shared libraries
 - Real-time collaborative editing of one selected file
 - Concurrent inserts/deletes that converge via Yjs CRDTs
-- Host-independent sessions for as long as the local sync server stays running
-- Automated unit and multi-client synchronization tests
+- Host-independent sessions backed by PostgreSQL
+- Server restart recovery from persisted Yjs binary state
+- Offline Yjs edits that merge on reconnect while a session stays open
+- Automated protocol tests plus PostgreSQL integration tests
 
-Not in Milestone 1: PostgreSQL persistence, remote cursors, multi-file workspaces, protected editing, authentication, or cloud hosting.
+Not in Milestone 2: named remote cursors, multi-file workspaces, protected editing, authentication, or cloud hosting.
 
 ---
 
@@ -323,10 +327,14 @@ CodeSync/
 ├── apps/
 │   ├── vscode-extension/   # VS Code client: commands, editor binding, status
 │   └── sync-server/        # Host-independent Yjs WebSocket server
+│       ├── migrations/     # PostgreSQL schema
+│       └── src/            # rooms, stores, CLI
 ├── packages/
 │   └── shared/             # Protocol constants, IDs, Yjs text helpers
-├── tests/                  # Multi-client WebSocket integration tests
+├── tests/                  # Protocol and PostgreSQL integration tests
 ├── fixtures/               # Sample workspaces for two Extension Hosts
+├── docker-compose.yml      # Local PostgreSQL 16
+├── .env.example            # Database URL template (no secrets)
 └── package.json            # npm workspaces root
 ```
 
@@ -351,28 +359,81 @@ VS Code A  --Yjs update-->  Sync Server (in-memory Y.Doc)  --Yjs update-->  VS C
 2. If the shared document already has content, that content replaces the local editor buffer.
 3. A joining client's stale file must not overwrite newer shared state.
 
-**Persistence in this milestone.** Rooms are kept in server memory even after every client disconnects. Restarting the server still loses document state. Durable storage is Milestone 2.
+**Persistence in Milestone 1.** Rooms were kept in server memory even after every client disconnects. Restarting the server lost document state.
+
+---
+
+## Milestone 2 Architecture
+
+```text
+VS Code A  --Yjs update-->  Sync Server  --persist snapshot-->  PostgreSQL (BYTEA)
+     ^                         |  then broadcast
+     |                         v
+     |                    in-memory Y.Doc (restored before clients join)
+     +-------- reconnect / restart pulls persisted CRDT state ---------- VS Code B
+```
+
+The production CLI **requires** `DATABASE_URL` and refuses to start if PostgreSQL is unreachable. Protocol tests may inject an in-memory `DocumentStore`; that store is not used by `npm run dev:server`.
+
+### Persistence design
+
+Each session ID is the primary key of a `sessions` row:
+
+| Column | Type | Role |
+| --- | --- | --- |
+| `session_id` | `TEXT PRIMARY KEY` | Shared document identity (`cs-…`) |
+| `yjs_state` | `BYTEA NOT NULL` | `Y.encodeStateAsUpdate()` snapshot — source of truth |
+| `content_preview` | `TEXT` | Derived UTF-8 text for debugging only |
+| `updated_at` | `TIMESTAMPTZ` | Last successful persist |
+
+**Why snapshots instead of an append-only update log?** A full Yjs update snapshot reconstructs the exact `Y.Doc`, including CRDT metadata, with a single `Y.applyUpdate` on restore. It avoids log-compaction machinery at this scale (one document per session, local development). The cost is writing the whole document on each persist. An update log would be a better fit later for very large documents or high-frequency history; it is not required for Milestone 2 reliability.
+
+Writes are **serialized per session**. Concurrent edits apply to the in-memory `Y.Doc` first (Yjs protocol), then a single persist chain encodes the latest snapshot, waits for PostgreSQL, and only then broadcasts the incremental updates to other clients.
+
+### Durability guarantees
+
+- A remote client is not sent an update until PostgreSQL has accepted the snapshot that includes it.
+- Database write failures are logged, the update is **not** broadcast, and the persist is retried on the next mutation or during shutdown.
+- Server shutdown waits for outstanding persist operations (`waitForIdle`) before closing rooms.
+- A room is restored from PostgreSQL **before** the WebSocket upgrade completes. Clients never sync against an empty in-memory document that would overwrite durable state.
+- Production does not fall back to volatile memory if PostgreSQL is down.
+
+**Crash window (honest limitation).** The y-websocket protocol applies an update on the originator immediately, then sends it to the server. CodeSync does **not** add a client-visible durable acknowledgment (that would be a protocol change). If the server process dies after applying an update in memory and before PostgreSQL commits, and the originator then destroys its `Y.Doc` (Leave Session), that update can be lost. If the originator stays in the session and reconnects with the same `Y.Doc`, Yjs can still merge the unsynced operations.
+
+### Offline reconciliation
+
+| Case | Behavior |
+| --- | --- |
+| Rejoin with a **stale local file** after Leave, or a new editor opening the session | Persisted shared Yjs state wins (`planInitialSync` → `apply-shared`). The file is not CRDT-merged. |
+| **Same session still open**, WebSocket dropped, user keeps typing | Edits stay on the live `Y.Doc` and merge through Yjs on reconnect. |
+| **Server restart** while clients remain in session | Provider reconnects; server restores from PostgreSQL first; client Yjs state merges. |
+| Two clients reconnect with concurrent Yjs operations | Yjs merges. Not last-write-wins. |
+
+Leaving a session destroys the local `Y.Doc`. File-only edits made after Leave are **not** treated as unsynchronized CRDT updates.
 
 ---
 
 ## Local Development
 
-Requirements: Node.js 20+ and npm.
+Requirements: Node.js 20+, npm, and Docker Desktop (for PostgreSQL).
 
 ```bash
+cp .env.example .env
 npm install
+npm run db:up
+npm run db:migrate
 npm test
 npm run build
 npm run dev:server
 ```
 
-The server listens on `ws://127.0.0.1:1234` and `http://127.0.0.1:1234/health`.
+The server listens on `ws://127.0.0.1:1234` and `http://127.0.0.1:1234/health`. Health reports `persistence: "postgres"` and `database: "connected"` when PostgreSQL is up.
 
 ### Manual test with two editor windows
 
 Cursor and Grok Build **cannot** run two Extension Development Host debug sessions at once. The `extensionHost` debugger reuses the current window and ignores `--user-data-dir`. Launch two **separate app processes** instead.
 
-1. Confirm the sync server is running (`http://127.0.0.1:1234/health`). If it is not: `npm run start:server`.
+1. Start PostgreSQL (`npm run db:up`) and confirm the sync server is running (`http://127.0.0.1:1234/health` should show `"database":"connected"`). If it is not: `cp .env.example .env` then `npm run start:server`.
 2. In a repo terminal, run:
 
    ```bash
@@ -394,6 +455,39 @@ Do **not** start **Extension Host A (single, debugger)** and **Extension Host B 
 
 Fixture workspaces pre-set `codesync.displayName` to Roshan / Bob and `codesync.serverUrl` to `ws://127.0.0.1:1234`.
 
+### Server restart recovery (manual)
+
+This is the Milestone 2 GUI check. Do not skip recording the session ID.
+
+1. `npm run db:up` then `npm run start:server` (or `npm run dev:server`).
+2. `npm run dev:hosts` — open `shared.txt` in both windows.
+3. Window A: **CodeSync: Start Collaboration Session**. Copy the session ID.
+4. Window B: **CodeSync: Join Collaboration Session** with that ID.
+5. Edit from both sides until the buffers match. Note a distinctive string.
+6. Both windows: **CodeSync: Leave Collaboration Session**.
+7. Stop the sync server only (`Ctrl+C`). Leave PostgreSQL running. Do **not** run `docker compose down -v`.
+8. `npm run start:server` again.
+9. Both windows: join the **same** session ID. Open `shared.txt` first.
+10. Both editors should show the distinctive string from step 5. Continue editing; both sides should still converge.
+
+Automated coverage for restart, stale-file rejoin, and offline Yjs merge lives in `tests/persistence.test.ts`. The GUI steps above were **not** claimed as passed by the Milestone 2 implementation work; run them locally to confirm the editor hosts.
+
+### Docker Compose and persistence commands
+
+| Command | Purpose |
+| --- | --- |
+| `npm run db:up` | Start PostgreSQL 16 with a named volume (`codesync-pgdata`) |
+| `npm run db:migrate` | Apply `apps/sync-server/migrations` (also runs automatically on server start) |
+| `npm run dev:server` | Start the sync server with watch mode (`DATABASE_URL` required) |
+| `npm run start:server` | Start the sync server once |
+| `Ctrl+C` | Stop the sync server; waits for outstanding persists |
+| `npm run db:down` | Stop the Postgres container **without** deleting the volume |
+| `npm test` | Milestone 1 protocol tests plus PostgreSQL integration tests |
+| `npm run db:psql` | Inspect rows: `\dt` then `SELECT session_id, length(yjs_state), left(content_preview, 80), updated_at FROM sessions;` |
+| `docker compose down -v` | Manual cleanup only: deletes `codesync-pgdata`. Never run this from scripts. |
+
+Restarting only the Node server must not wipe sessions. Restarting the Postgres container without `-v` also keeps data.
+
 ### Commands
 
 | Command | Purpose |
@@ -405,14 +499,17 @@ Fixture workspaces pre-set `codesync.displayName` to Roshan / Bob and `codesync.
 
 ---
 
-## Known Limitations (Milestone 1)
+## Known Limitations (Milestone 2)
 
 - One shared document per session. Project-wide file trees are Milestone 4.
-- Server state is in-memory only. A server restart empties all rooms.
 - No remote cursor or selection decorations yet (Milestone 3).
+- The y-websocket protocol has no durable client ack. Originator-local edits can be lost if the server dies before PostgreSQL commits **and** the client then destroys its `Y.Doc`.
+- After a persist failure, other clients do not receive the update until a later successful save. The in-memory room may be ahead of PostgreSQL until that retry.
+- If PostgreSQL goes down after the server has already started, existing rooms keep serving in-memory state; new persists fail closed (no broadcast). New rooms cannot be restored.
+- Leaving a session and editing the file afterward is not offline CRDT editing. Rejoin applies persisted shared state.
 - If two clients seed an empty room at the exact same instant with different local files, Yjs will merge both inserts (possible duplication). Join sequentially after the first seed for predictable results.
 - Shared text is written into the editor buffer; saving to disk is still a normal VS Code save.
-- The development server has no authentication. Do not expose it on a public network.
+- The development server has no authentication. Do not expose it or PostgreSQL on a public network. Compose binds Postgres to localhost:5432 for local use only.
 
 ---
 

@@ -12,6 +12,7 @@
         "HOST": "127.0.0.1",
         "PORT": "1234"
       },
+      "envFile": "${workspaceFolder}/.env",
       "console": "integratedTerminal",
       "skipFiles": ["<node_internals>/**"]
     },

@@ -1,0 +1,89 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import pg from "pg";
+import type { DocumentStore } from "./store.js";
+
+const { Pool } = pg;
+
+export class PostgresDocumentStore implements DocumentStore {
+  readonly kind = "postgres" as const;
+
+  private constructor(private readonly pool: pg.Pool) {}
+
+  static async connect(databaseUrl: string): Promise<PostgresDocumentStore> {
+    if (!databaseUrl.trim()) {
+      throw new Error("DATABASE_URL is required");
+    }
+
+    const pool = new Pool({
+      connectionString: databaseUrl,
+      max: 10,
+      connectionTimeoutMillis: 8_000
+    });
+
+    try {
+      await pool.query("SELECT 1");
+      await runMigrations(pool);
+    } catch (error) {
+      await pool.end().catch(() => undefined);
+      throw new Error(
+        `PostgreSQL is unavailable. Start it with \`docker compose up -d\` and set DATABASE_URL. ${errorMessage(error)}`
+      );
+    }
+
+    console.log("[codesync] connected to PostgreSQL");
+    return new PostgresDocumentStore(pool);
+  }
+
+  async load(sessionId: string): Promise<Uint8Array | null> {
+    const result = await this.pool.query<{ yjs_state: Buffer }>(
+      "SELECT yjs_state FROM sessions WHERE session_id = $1",
+      [sessionId]
+    );
+    const row = result.rows[0];
+    if (!row) {
+      return null;
+    }
+    return new Uint8Array(row.yjs_state);
+  }
+
+  async save(
+    sessionId: string,
+    state: Uint8Array,
+    contentPreview: string
+  ): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO sessions (session_id, yjs_state, content_preview, updated_at)
+       VALUES ($1, $2, $3, NOW())
+       ON CONFLICT (session_id) DO UPDATE SET
+         yjs_state = EXCLUDED.yjs_state,
+         content_preview = EXCLUDED.content_preview,
+         updated_at = NOW()`,
+      [sessionId, Buffer.from(state), contentPreview]
+    );
+  }
+
+  async ping(): Promise<void> {
+    await this.pool.query("SELECT 1");
+  }
+
+  async close(): Promise<void> {
+    await this.pool.end();
+  }
+}
+
+async function runMigrations(pool: pg.Pool): Promise<void> {
+  const migrationFile = path.join(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "..",
+    "migrations",
+    "001_create_sessions.sql"
+  );
+  const sql = await fs.readFile(migrationFile, "utf8");
+  await pool.query(sql);
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

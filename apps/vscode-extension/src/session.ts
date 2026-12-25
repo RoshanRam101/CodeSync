@@ -541,6 +541,7 @@ export class SessionController implements vscode.Disposable {
       presence,
       getExcludePatterns(),
       options.seed ? "host" : "joiner",
+      this.protection,
       this.protection
     );
 

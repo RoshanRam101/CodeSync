@@ -3,11 +3,15 @@ import {
   DEFAULT_LOCK_RENEW_MS,
   changeViolatesLock,
   decodeRange,
+  entryChangeViolatesLock,
+  evaluateFsOp,
   generateLockId,
   inspectEntryChanges,
   inspectUpdate,
   rangesOverlap,
   type EditingLock,
+  type FsOpKind,
+  type FsOpVerdict,
   type LockKind,
   type LockRange,
   type LockView,
@@ -190,6 +194,19 @@ export class LockManager {
     });
   }
 
+  checkFsOp(
+    ydoc: Y.Doc,
+    ownerId: string,
+    op: FsOpKind,
+    from: string
+  ): FsOpVerdict {
+    if (!this.protectionEnabled) {
+      return { ok: true };
+    }
+    this.expire();
+    return evaluateFsOp(this.list(), ydoc, ownerId, op, from);
+  }
+
   evaluateUpdate(doc: Y.Doc, update: Uint8Array, ownerId: string): UpdateVerdict {
     if (!this.protectionEnabled) {
       return { ok: true, dropFileIds: [] };
@@ -212,21 +229,20 @@ export class LockManager {
     }
     for (const change of entryChanges) {
       for (const lock of this.locks.values()) {
-        if (lock.fileId !== change.fileId || lock.ownerId === ownerId) {
+        if (!entryChangeViolatesLock(change, lock, ownerId)) {
           continue;
         }
-        if (change.kind === "delete") {
-          return {
-            ok: false,
-            reason: "Cannot delete a file that another collaborator has locked.",
-            fileId: change.fileId,
-            dropFileIds: []
-          };
-        }
-        // Path changes (rename/move) keep the stable file id and must be
-        // accepted. Rejecting them after a local VS Code Explorer rename
-        // diverges the two workspaces: the originator already moved the
-        // file on disk, but peers never receive the metadata update.
+        return {
+          ok: false,
+          reason:
+            change.kind === "delete"
+              ? lock.kind === "file"
+                ? "Cannot delete a file locked by another collaborator."
+                : "Cannot delete a file that contains another collaborator's locked range."
+              : "Cannot rename or move a file locked by another collaborator.",
+          fileId: change.fileId,
+          dropFileIds: []
+        };
       }
     }
     return {

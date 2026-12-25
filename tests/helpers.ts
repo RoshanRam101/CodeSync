@@ -155,6 +155,38 @@ export async function acquireLock(
   return result;
 }
 
+export async function requestFsOp(
+  provider: WebsocketProvider,
+  inbox: LockInbox,
+  op: "rename" | "delete",
+  from: string,
+  to?: string
+): Promise<Extract<LockMessage, { type: "fs-result" }>> {
+  const requestId = generateRequestId();
+  sendLock(provider, {
+    type: "fs-op",
+    requestId,
+    op,
+    from,
+    to
+  });
+  await waitFor(
+    () =>
+      inbox.messages.some(
+        (message) => message.type === "fs-result" && message.requestId === requestId
+      ),
+    8_000,
+    "Timed out waiting for filesystem operation result"
+  );
+  const result = inbox.messages.find(
+    (message) => message.type === "fs-result" && message.requestId === requestId
+  );
+  if (!result || result.type !== "fs-result") {
+    throw new Error("Missing fs-result");
+  }
+  return result;
+}
+
 function providerSocket(
   provider: WebsocketProvider
 ): { onmessage: ((event: { data: unknown }) => void) | null; send: (data: Uint8Array) => void; readyState: number } | null {

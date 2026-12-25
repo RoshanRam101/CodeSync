@@ -15,6 +15,7 @@ import {
   decodeRange,
   encodeLockMessage,
   encodeRange,
+  evaluateFsOp,
   inspectEntryChanges,
   inspectUpdate,
   peekMessageType,
@@ -220,5 +221,47 @@ describe("inspectUpdate and enforcement helpers", () => {
     expect(inspectEntryChanges(before, update)).toEqual([
       { fileId, kind: "path" }
     ]);
+  });
+});
+
+describe("filesystem lock policy", () => {
+  it("blocks non-owner whole-file rename and delete, including parent folders", () => {
+    const doc = new Y.Doc();
+    importLocalTree(doc, [
+      { path: "src/main.ts", kind: "file", content: "main" },
+      { path: "src/utils.ts", kind: "file", content: "utils" }
+    ]);
+    const fileId = findEntryByPath(doc, "src/main.ts")?.id ?? "";
+    const locks = [
+      fileLock("own-a", fileId)
+    ];
+    expect(evaluateFsOp(locks, doc, "own-b", "rename", "src/main.ts").ok).toBe(
+      false
+    );
+    expect(evaluateFsOp(locks, doc, "own-b", "delete", "src/main.ts").ok).toBe(
+      false
+    );
+    expect(evaluateFsOp(locks, doc, "own-b", "rename", "src").ok).toBe(false);
+    expect(evaluateFsOp(locks, doc, "own-a", "rename", "src/main.ts").ok).toBe(
+      true
+    );
+  });
+
+  it("allows rename of a range-locked file and blocks delete", () => {
+    const doc = new Y.Doc();
+    importLocalTree(doc, [
+      { path: "src/main.ts", kind: "file", content: "AAAA\nBBBB\nCCCC" }
+    ]);
+    const fileId = findEntryByPath(doc, "src/main.ts")?.id ?? "";
+    const ytext = ensureFileText(doc, fileId);
+    const locks = [rangeLock(ytext, "own-a", 5, 9)];
+    locks[0]!.fileId = fileId;
+    expect(evaluateFsOp(locks, doc, "own-b", "rename", "src/main.ts").ok).toBe(
+      true
+    );
+    expect(evaluateFsOp(locks, doc, "own-b", "delete", "src/main.ts").ok).toBe(
+      false
+    );
+    expect(evaluateFsOp(locks, doc, "own-b", "delete", "src").ok).toBe(false);
   });
 });

@@ -26,6 +26,7 @@ import {
   enableProtection,
   ensureTestPostgres,
   hookLockInbox,
+  requestFsOp,
   sendLock,
   waitFor,
   waitForSync,
@@ -523,7 +524,10 @@ describe("protected editing PostgreSQL compatibility", () => {
     expect((await acquireLock(alice.provider, aliceInbox, fileId, "file")).ok).toBe(
       true
     );
-    expect(renameEntry(bob.ydoc, "src/main.ts", "src/app.ts").ok).toBe(true);
+    expect(
+      (await requestFsOp(alice.provider, aliceInbox, "rename", "src/main.ts", "src/app.ts"))
+        .ok
+    ).toBe(true);
     await waitFor(() => findEntryByPath(alice.ydoc, "src/app.ts")?.id === fileId);
     await first.getRoom(room)?.waitForIdle();
     alice.destroy();
@@ -607,66 +611,74 @@ describe("locked-file rename and move WebSocket integration", () => {
     return { alice, bob, fileId };
   }
 
-  it("lets a non-owner rename a locked file and both clients keep the same id", async () => {
+  it("rejects a non-owner rename and keeps both trees on the original path", async () => {
     const server = await start();
     const room = "cs-lock-peer-rename";
     const { alice, bob, fileId } = await seedLockedFile(server, room);
     const aliceTree = new ProjectTree(alice.ydoc);
     const bobTree = new ProjectTree(bob.ydoc);
 
-    const local = bobTree.localRename("src/main.ts", "src/app.ts");
-    expect(local.ok).toBe(true);
-    expect(local.reverted).toBe(false);
+    const local = bobTree.exploreRename("src/main.ts", "src/app.ts", false);
+    expect(local.reverted).toBe(true);
+    const denied = await requestFsOp(
+      bob.provider,
+      bob.inbox,
+      "rename",
+      "src/main.ts",
+      "src/app.ts"
+    );
+    expect(denied.ok).toBe(false);
 
-    await waitFor(() => findEntryByPath(alice.ydoc, "src/app.ts")?.id === fileId);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await server.getRoom(room)?.waitForIdle();
     aliceTree.pull();
     bobTree.pull();
 
-    expect(findEntryByPath(alice.ydoc, "src/app.ts")?.id).toBe(fileId);
-    expect(findEntryByPath(bob.ydoc, "src/app.ts")?.id).toBe(fileId);
-    expect(findEntryByPath(alice.ydoc, "src/main.ts")).toBeNull();
-    expect(findEntryByPath(bob.ydoc, "src/main.ts")).toBeNull();
-    expect(aliceTree.files.get("src/app.ts")).toBeDefined();
-    expect(bobTree.files.get("src/app.ts")).toBeDefined();
-    expect(aliceTree.files.has("src/main.ts")).toBe(false);
-    expect(bobTree.files.has("src/main.ts")).toBe(false);
-    expect(findEntryById(alice.ydoc, fileId)?.path).toBe("src/app.ts");
-    expect(server.getRoom(room)?.doc && findEntryById(server.getRoom(room)!.doc, fileId)?.path).toBe(
-      "src/app.ts"
+    expect(findEntryByPath(alice.ydoc, "src/main.ts")?.id).toBe(fileId);
+    expect(findEntryByPath(bob.ydoc, "src/main.ts")?.id).toBe(fileId);
+    expect(findEntryByPath(alice.ydoc, "src/app.ts")).toBeNull();
+    expect(findEntryByPath(bob.ydoc, "src/app.ts")).toBeNull();
+    expect(findEntryById(server.getRoom(room)!.doc, fileId)?.path).toBe(
+      "src/main.ts"
     );
+    expect(aliceTree.files.has("src/main.ts")).toBe(true);
+    expect(bobTree.files.has("src/main.ts")).toBe(true);
+    expect(aliceTree.files.has("src/app.ts")).toBe(false);
+    expect(bobTree.files.has("src/app.ts")).toBe(false);
     expect(bob.inbox.locks[0]?.fileId).toBe(fileId);
-
-    const before = getFileText(alice.ydoc, fileId)?.toString();
-    getFileText(bob.ydoc, fileId)?.insert(0, "HACK");
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    await server.getRoom(room)?.waitForIdle();
-    expect(getFileText(alice.ydoc, fileId)?.toString()).toBe(before);
   });
 
-  it("keeps the lock effective after a move, then unlocks and deletes for both", async () => {
+  it("blocks non-owner move and delete, then allows them after unlock", async () => {
     const server = await start();
     const room = "cs-lock-peer-move";
     const { alice, bob, fileId } = await seedLockedFile(server, room);
-    expect(renameEntry(bob.ydoc, "src/main.ts", "lib/main.ts").ok).toBe(true);
-    await waitFor(() => findEntryByPath(alice.ydoc, "lib/main.ts")?.id === fileId);
-    expect(findEntryByPath(bob.ydoc, "lib/main.ts")?.id).toBe(fileId);
-    expect(bob.inbox.locks[0]?.fileId).toBe(fileId);
 
-    getFileText(alice.ydoc, fileId)?.insert(0, "ok-");
-    await waitFor(() => getFileText(bob.ydoc, fileId)?.toString() === "ok-AAAA\nBBBB\nCCCC");
+    expect(
+      (await requestFsOp(bob.provider, bob.inbox, "rename", "src/main.ts", "lib/main.ts")).ok
+    ).toBe(false);
+    expect(
+      (await requestFsOp(bob.provider, bob.inbox, "delete", "src/main.ts")).ok
+    ).toBe(false);
+    expect(findEntryByPath(alice.ydoc, "src/main.ts")?.id).toBe(fileId);
+    expect(findEntryByPath(bob.ydoc, "src/main.ts")?.id).toBe(fileId);
+
+    expect(
+      (await requestFsOp(alice.provider, alice.inbox, "rename", "src/main.ts", "lib/main.ts")).ok
+    ).toBe(true);
+    await waitFor(() => findEntryByPath(bob.ydoc, "lib/main.ts")?.id === fileId);
+    expect(bob.inbox.locks[0]?.fileId).toBe(fileId);
 
     const lockId = alice.inbox.locks[0]?.lockId ?? "";
     sendLock(alice.provider, { type: "release", lockId });
     await waitFor(() => bob.inbox.locks.length === 0);
 
     getFileText(bob.ydoc, fileId)?.insert(0, "post-");
-    await waitFor(
-      () => getFileText(alice.ydoc, fileId)?.toString() === "post-ok-AAAA\nBBBB\nCCCC"
-    );
+    await waitFor(() => getFileText(alice.ydoc, fileId)?.toString()?.startsWith("post-"));
 
-    deleteEntry(alice.ydoc, "lib/main.ts");
-    await waitFor(() => findEntryByPath(bob.ydoc, "lib/main.ts") === null);
-    expect(findEntryByPath(alice.ydoc, "lib/main.ts")).toBeNull();
+    expect(
+      (await requestFsOp(bob.provider, bob.inbox, "delete", "lib/main.ts")).ok
+    ).toBe(true);
+    await waitFor(() => findEntryByPath(alice.ydoc, "lib/main.ts") === null);
   });
 
   it("allows rename while a range lock is held", async () => {
@@ -691,7 +703,17 @@ describe("locked-file rename and move WebSocket integration", () => {
       ).ok
     ).toBe(true);
 
-    expect(renameEntry(bob.ydoc, "src/main.ts", "src/renamed.ts").ok).toBe(true);
+    expect(
+      (
+        await requestFsOp(
+          bob.provider,
+          bob.inbox,
+          "rename",
+          "src/main.ts",
+          "src/renamed.ts"
+        )
+      ).ok
+    ).toBe(true);
     await waitFor(() => findEntryByPath(alice.ydoc, "src/renamed.ts")?.id === fileId);
     expect(findEntryByPath(bob.ydoc, "src/renamed.ts")?.id).toBe(fileId);
 
@@ -703,6 +725,10 @@ describe("locked-file rename and move WebSocket integration", () => {
 
     getFileText(bob.ydoc, fileId)?.insert(getFileText(bob.ydoc, fileId)!.length, "Z");
     await waitFor(() => getFileText(alice.ydoc, fileId)?.toString()?.endsWith("Z"));
+    expect(
+      (await requestFsOp(bob.provider, bob.inbox, "delete", "src/renamed.ts")).ok
+    ).toBe(false);
+    expect(findEntryByPath(alice.ydoc, "src/renamed.ts")?.id).toBe(fileId);
   });
 
   it("resolves concurrent rename and lock acquisition onto the same file id", async () => {
@@ -715,19 +741,88 @@ describe("locked-file rename and move WebSocket integration", () => {
     const fileId = findEntryByPath(alice.ydoc, "src/main.ts")?.id ?? "";
     await enableProtection(alice.provider, alice.inbox);
 
-    const [granted] = await Promise.all([
+    const [granted, renamed] = await Promise.all([
       acquireLock(alice.provider, alice.inbox, fileId, "file"),
-      Promise.resolve(renameEntry(bob.ydoc, "src/main.ts", "src/app.ts"))
+      requestFsOp(bob.provider, bob.inbox, "rename", "src/main.ts", "src/app.ts")
     ]);
     expect(granted.ok).toBe(true);
-    await waitFor(
-      () =>
-        findEntryByPath(alice.ydoc, "src/app.ts")?.id === fileId &&
-        findEntryByPath(bob.ydoc, "src/app.ts")?.id === fileId
-    );
-    expect(findEntryByPath(alice.ydoc, "src/main.ts")).toBeNull();
-    expect(findEntryByPath(bob.ydoc, "src/main.ts")).toBeNull();
     await waitFor(() => bob.inbox.locks.some((lock) => lock.fileId === fileId));
+    const alicePath = findEntryById(alice.ydoc, fileId)?.path;
+    const bobPath = findEntryById(bob.ydoc, fileId)?.path;
+    const serverPath = findEntryById(server.getRoom("cs-lock-rename-race")!.doc, fileId)
+      ?.path;
+    expect(alicePath).toBe(bobPath);
+    expect(bobPath).toBe(serverPath);
+    expect(alicePath === "src/main.ts" || alicePath === "src/app.ts").toBe(true);
+    if (!renamed.ok) {
+      expect(alicePath).toBe("src/main.ts");
+    }
+  });
+
+  it("picks one winner when two clients rename the same unlocked file", async () => {
+    const server = await start();
+    const { alice, bob } = await pair(server, "cs-lock-rename-conflict");
+    importLocalTree(alice.ydoc, [
+      { path: "src/main.ts", kind: "file", content: "main" }
+    ]);
+    await waitFor(() => Boolean(findEntryByPath(bob.ydoc, "src/main.ts")));
+    const fileId = findEntryByPath(alice.ydoc, "src/main.ts")?.id ?? "";
+    await enableProtection(alice.provider, alice.inbox);
+
+    const [aliceRename, bobRename] = await Promise.all([
+      requestFsOp(alice.provider, alice.inbox, "rename", "src/main.ts", "src/a.ts"),
+      requestFsOp(bob.provider, bob.inbox, "rename", "src/main.ts", "src/b.ts")
+    ]);
+    expect(aliceRename.ok !== bobRename.ok).toBe(true);
+    await waitFor(() => {
+      const path = findEntryById(alice.ydoc, fileId)?.path;
+      return path === "src/a.ts" || path === "src/b.ts";
+    });
+    const winner =
+      findEntryById(server.getRoom("cs-lock-rename-conflict")!.doc, fileId)?.path;
+    expect(winner === "src/a.ts" || winner === "src/b.ts").toBe(true);
+    await waitFor(() => findEntryById(alice.ydoc, fileId)?.path === winner);
+    await waitFor(() => findEntryById(bob.ydoc, fileId)?.path === winner);
+    expect(findEntryByPath(alice.ydoc, winner === "src/a.ts" ? "src/b.ts" : "src/a.ts")).toBeNull();
+    expect(findEntryByPath(bob.ydoc, winner === "src/a.ts" ? "src/b.ts" : "src/a.ts")).toBeNull();
+  });
+
+  it("rejects renaming a parent folder that contains a whole-file lock", async () => {
+    const server = await start();
+    const { alice, bob, fileId } = await seedLockedFile(server, "cs-lock-folder-rename");
+    expect(
+      (await requestFsOp(bob.provider, bob.inbox, "rename", "src", "lib")).ok
+    ).toBe(false);
+    expect(findEntryByPath(alice.ydoc, "src/main.ts")?.id).toBe(fileId);
+    expect(findEntryByPath(bob.ydoc, "src/main.ts")?.id).toBe(fileId);
+    expect(findEntryByPath(alice.ydoc, "lib/main.ts")).toBeNull();
+  });
+
+  it("rejects deleting a parent folder that contains a range lock", async () => {
+    const server = await start();
+    const { alice, bob } = await pair(server, "cs-lock-folder-range-delete");
+    importLocalTree(alice.ydoc, [
+      { path: "src/main.ts", kind: "file", content: "AAAA\nBBBB\nCCCC" }
+    ]);
+    await waitFor(() => Boolean(findEntryByPath(bob.ydoc, "src/main.ts")));
+    const fileId = findEntryByPath(alice.ydoc, "src/main.ts")?.id ?? "";
+    const ytext = getFileText(alice.ydoc, fileId);
+    await enableProtection(alice.provider, alice.inbox);
+    expect(
+      (
+        await acquireLock(
+          alice.provider,
+          alice.inbox,
+          fileId,
+          "range",
+          encodeRange(ytext!, 5, 9)
+        )
+      ).ok
+    ).toBe(true);
+    expect(
+      (await requestFsOp(bob.provider, bob.inbox, "delete", "src")).ok
+    ).toBe(false);
+    expect(findEntryByPath(alice.ydoc, "src/main.ts")?.id).toBe(fileId);
   });
 
   it("reverts a local-first rename that the manifest rejects", async () => {
@@ -756,8 +851,18 @@ describe("locked-file rename and move WebSocket integration", () => {
     const server = await start();
     const room = "cs-lock-rename-rejoin";
     const { alice, bob, fileId } = await seedLockedFile(server, room);
-    expect(renameEntry(bob.ydoc, "src/main.ts", "src/app.ts").ok).toBe(true);
-    await waitFor(() => findEntryByPath(alice.ydoc, "src/app.ts")?.id === fileId);
+    expect(
+      (
+        await requestFsOp(
+          alice.provider,
+          alice.inbox,
+          "rename",
+          "src/main.ts",
+          "src/app.ts"
+        )
+      ).ok
+    ).toBe(true);
+    await waitFor(() => findEntryByPath(bob.ydoc, "src/app.ts")?.id === fileId);
     bob.destroy();
     const bobIndex = clients.indexOf(bob);
     if (bobIndex >= 0) {

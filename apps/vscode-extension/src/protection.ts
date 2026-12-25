@@ -9,12 +9,14 @@ import {
   decodeRange,
   encodeLockMessage,
   encodeRange,
+  evaluateFsOp,
   findEntryById,
   generateRequestId,
   peekMessageType,
   MESSAGE_LOCK,
   type ContentChange,
   type EditingLock,
+  type FsOpKind,
   type LockMessage,
   type LockView
 } from "@codesync/shared";
@@ -33,9 +35,21 @@ export interface ProtectionSnapshot {
 }
 
 type PendingRequest = {
-  resolve: (message: Extract<LockMessage, { type: "result" }>) => void;
+  resolve: (message: LockMessage) => void;
   timer: ReturnType<typeof setTimeout>;
 };
+
+export interface FsOpResult {
+  ok: boolean;
+  reason?: string;
+}
+
+export interface FsAuthority {
+  isProtectionEnabled(): boolean;
+  previewFsOp(op: FsOpKind, from: string): FsOpResult;
+  requestFsOp(op: FsOpKind, from: string, to?: string): Promise<FsOpResult>;
+  notifyFsBlocked(reason: string): void;
+}
 
 type ProviderSocket = {
   onmessage: ((event: { data: unknown }) => void) | null;
@@ -97,6 +111,53 @@ export class ProtectionController implements vscode.Disposable, EditGuard {
     this.snapshot = emptySnapshot();
     this.clearDecorations();
     this.onChange();
+  }
+
+  isProtectionEnabled(): boolean {
+    return this.snapshot.protectionEnabled;
+  }
+
+  previewFsOp(op: FsOpKind, from: string): FsOpResult {
+    if (!this.snapshot.protectionEnabled || !this.ydoc) {
+      return { ok: true };
+    }
+    return evaluateFsOp(
+      this.snapshot.locks,
+      this.ydoc,
+      this.snapshot.ownerId ?? "",
+      op,
+      from
+    );
+  }
+
+  async requestFsOp(
+    op: FsOpKind,
+    from: string,
+    to?: string
+  ): Promise<FsOpResult> {
+    if (!this.snapshot.protectionEnabled) {
+      return { ok: true };
+    }
+    const requestId = generateRequestId();
+    const reply = await this.requestMessage({
+      type: "fs-op",
+      requestId,
+      op,
+      from,
+      to
+    });
+    if (!reply || reply.type !== "fs-result") {
+      return {
+        ok: false,
+        reason: "The server did not confirm the file operation."
+      };
+    }
+    return { ok: reply.ok, reason: reply.reason };
+  }
+
+  notifyFsBlocked(reason: string): void {
+    this.notifyBlocked(reason);
+    void vscode.window.showWarningMessage(`CodeSync: ${reason}`);
   }
 
   allowLocalEdit(fileId: string, changes: ContentChange[]): boolean {
@@ -395,7 +456,7 @@ export class ProtectionController implements vscode.Disposable, EditGuard {
       this.onChange();
       return;
     }
-    if (message.type === "result") {
+    if (message.type === "result" || message.type === "fs-result") {
       const pending = this.pending.get(message.requestId);
       if (pending) {
         clearTimeout(pending.timer);
@@ -429,6 +490,14 @@ export class ProtectionController implements vscode.Disposable, EditGuard {
   private request(
     message: Extract<LockMessage, { type: "acquire" }>
   ): Promise<Extract<LockMessage, { type: "result" }> | undefined> {
+    return this.requestMessage(message).then((reply) =>
+      reply?.type === "result" ? reply : undefined
+    );
+  }
+
+  private requestMessage(
+    message: Extract<LockMessage, { type: "acquire" | "fs-op" }>
+  ): Promise<LockMessage | undefined> {
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(message.requestId);

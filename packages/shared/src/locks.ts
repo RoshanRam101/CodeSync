@@ -2,11 +2,13 @@ import * as decoding from "lib0/decoding";
 import * as encoding from "lib0/encoding";
 import * as Y from "yjs";
 import { decodeRelativeIndex, encodeRelativeIndex } from "./awareness.js";
+import { isPathPrefix, normalizeRelativePath } from "./paths.js";
 import {
   FILE_TEXT_PREFIX,
   getFileText,
   listEntries,
-  sessionKind
+  sessionKind,
+  type ProjectEntry
 } from "./project.js";
 import { projectTextFiles } from "./projectHydration.js";
 import { MESSAGE_LOCK, MESSAGE_SYNC, YTEXT_FIELD } from "./protocol.js";
@@ -18,6 +20,8 @@ export const DEFAULT_LOCK_RENEW_MS = 15_000;
 export const MAX_LOCK_MESSAGE_BYTES = 32_768;
 
 export type LockKind = "file" | "range";
+export type FsOpKind = "rename" | "delete";
+export const FS_ORIGIN = "codesync-fs";
 
 export interface LockRange {
   start: number[];
@@ -70,7 +74,28 @@ export type LockMessage =
       reason?: string;
       lock?: LockView;
     }
+  | {
+      type: "fs-op";
+      requestId: string;
+      op: FsOpKind;
+      from: string;
+      to?: string;
+    }
+  | {
+      type: "fs-result";
+      requestId: string;
+      ok: boolean;
+      reason?: string;
+      from?: string;
+      to?: string;
+    }
   | { type: "rejected-update"; reason: string; fileId?: string };
+
+export interface FsOpVerdict {
+  ok: boolean;
+  reason?: string;
+  fileId?: string;
+}
 
 export function generateOwnerId(): string {
   return `own-${randomHex(8)}`;
@@ -309,6 +334,73 @@ export function lockFileTypeName(fileId: string): string {
     return YTEXT_FIELD;
   }
   return `${FILE_TEXT_PREFIX}${fileId}`;
+}
+
+export function entriesAffectedByFsPath(
+  ydoc: Y.Doc,
+  path: string
+): ProjectEntry[] {
+  const normalized = normalizeRelativePath(path);
+  if (!normalized) {
+    return [];
+  }
+  return listEntries(ydoc).filter(
+    (entry) => entry.path === normalized || isPathPrefix(normalized, entry.path)
+  );
+}
+
+/**
+ * Whole-file locks block non-owner rename, move, and delete (including
+ * parent-folder operations). Range locks allow rename/move and block delete.
+ */
+export function evaluateFsOp(
+  locks: readonly EditingLock[],
+  ydoc: Y.Doc,
+  ownerId: string,
+  op: FsOpKind,
+  from: string
+): FsOpVerdict {
+  const affected = entriesAffectedByFsPath(ydoc, from);
+  for (const entry of affected) {
+    for (const lock of locks) {
+      if (lock.fileId !== entry.id || lock.ownerId === ownerId) {
+        continue;
+      }
+      if (lock.kind === "file") {
+        return {
+          ok: false,
+          reason:
+            op === "delete"
+              ? "Cannot delete a file locked by another collaborator."
+              : "Cannot rename or move a file locked by another collaborator.",
+          fileId: entry.id
+        };
+      }
+      if (op === "delete") {
+        return {
+          ok: false,
+          reason:
+            "Cannot delete a file that contains another collaborator's locked range.",
+          fileId: entry.id
+        };
+      }
+    }
+  }
+  return { ok: true };
+}
+
+export function entryChangeViolatesLock(
+  change: EntryChange,
+  lock: EditingLock,
+  ownerId: string
+): boolean {
+  if (lock.fileId !== change.fileId || lock.ownerId === ownerId) {
+    return false;
+  }
+  if (change.kind === "delete") {
+    return true;
+  }
+  return lock.kind === "file";
 }
 
 function randomHex(bytes: number): string {

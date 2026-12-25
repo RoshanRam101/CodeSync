@@ -3,6 +3,7 @@ import {
   LOCAL_ORIGIN,
   MAX_FILE_BYTES,
   deleteEntry,
+  entriesAffectedByFsPath,
   findEntryByPath,
   formatHydrationTrace,
   getFileText,
@@ -23,6 +24,7 @@ import {
 import * as vscode from "vscode";
 import * as Y from "yjs";
 import { DocumentBinding, type EditGuard } from "./documentBinding.js";
+import type { FsAuthority } from "./protection.js";
 import { PresenceController } from "./presence.js";
 
 export class ProjectWorkspace implements vscode.Disposable {
@@ -42,14 +44,21 @@ export class ProjectWorkspace implements vscode.Disposable {
     private readonly presence: PresenceController,
     private readonly exclusions: readonly string[] = DEFAULT_EXCLUSIONS,
     private readonly role: "host" | "joiner" = "joiner",
-    private readonly editGuard?: EditGuard
+    private readonly editGuard?: EditGuard,
+    private readonly fsAuthority?: FsAuthority
   ) {
     this.disposables.push(
       vscode.workspace.onDidCreateFiles((event) => {
         void this.onCreated(event.files);
       }),
+      vscode.workspace.onWillRenameFiles((event) => {
+        this.onWillRename(event);
+      }),
+      vscode.workspace.onWillDeleteFiles((event) => {
+        this.onWillDelete(event);
+      }),
       vscode.workspace.onDidDeleteFiles((event) => {
-        this.onDeleted(event.files);
+        void this.onDeleted(event.files);
       }),
       vscode.workspace.onDidRenameFiles((event) => {
         void this.onRenamed(event.files);
@@ -398,7 +407,57 @@ export class ProjectWorkspace implements vscode.Disposable {
     }
   }
 
-  private onDeleted(files: readonly vscode.Uri[]): void {
+  private readonly deleteSnapshots = new Map<
+    string,
+    { path: string; kind: "file" | "dir"; content?: string }[]
+  >();
+
+  /**
+   * VS Code cannot cancel Explorer rename/delete. onWill* only delays the
+   * operation (waitUntil) and lets us snapshot bytes. The actual block is:
+   * skip local Yjs writes, ask the server, then restore disk if rejected.
+   */
+  private onWillRename(event: vscode.FileWillRenameEvent): void {
+    event.waitUntil(
+      Promise.resolve().then(() => {
+        for (const file of event.files) {
+          const from = this.relativePath(file.oldUri);
+          if (!from) {
+            continue;
+          }
+          this.deleteSnapshots.set(from, this.snapshotSubtree(from));
+          const preview = this.fsAuthority?.previewFsOp("rename", from);
+          if (preview && !preview.ok) {
+            this.fsAuthority?.notifyFsBlocked(
+              preview.reason ?? "That file is locked by another collaborator."
+            );
+          }
+        }
+      })
+    );
+  }
+
+  private onWillDelete(event: vscode.FileWillDeleteEvent): void {
+    event.waitUntil(
+      Promise.resolve().then(() => {
+        for (const uri of event.files) {
+          const relative = this.relativePath(uri);
+          if (!relative) {
+            continue;
+          }
+          this.deleteSnapshots.set(relative, this.snapshotSubtree(relative));
+          const preview = this.fsAuthority?.previewFsOp("delete", relative);
+          if (preview && !preview.ok) {
+            this.fsAuthority?.notifyFsBlocked(
+              preview.reason ?? "That file is locked by another collaborator."
+            );
+          }
+        }
+      })
+    );
+  }
+
+  private async onDeleted(files: readonly vscode.Uri[]): Promise<void> {
     if (this.ignoreLocalFs()) {
       return;
     }
@@ -407,7 +466,22 @@ export class ProjectWorkspace implements vscode.Disposable {
       if (!relative) {
         continue;
       }
+      if (this.fsAuthority?.isProtectionEnabled()) {
+        const result = await this.fsAuthority.requestFsOp("delete", relative);
+        if (!result.ok) {
+          this.fsAuthority.notifyFsBlocked(
+            result.reason ?? "That file is locked by another collaborator."
+          );
+          await this.restoreSubtree(relative);
+          this.enqueueManifest();
+          this.deleteSnapshots.delete(relative);
+          continue;
+        }
+        this.deleteSnapshots.delete(relative);
+        continue;
+      }
       deleteEntry(this.ydoc, relative);
+      this.deleteSnapshots.delete(relative);
     }
   }
 
@@ -424,12 +498,36 @@ export class ProjectWorkspace implements vscode.Disposable {
         continue;
       }
       if (matchExclude(to, this.exclusions)) {
+        if (this.fsAuthority?.isProtectionEnabled()) {
+          const result = await this.fsAuthority.requestFsOp("delete", from);
+          if (!result.ok) {
+            this.fsAuthority.notifyFsBlocked(
+              result.reason ?? "That file is locked by another collaborator."
+            );
+            await this.reconcileRejectedRename(from, to, newUri, oldUri);
+          }
+          this.deleteSnapshots.delete(from);
+          continue;
+        }
         deleteEntry(this.ydoc, from);
         continue;
       }
-      const result = renameEntry(this.ydoc, from, to);
-      if (!result.ok) {
-        if (result.reason === "occupied") {
+      if (this.fsAuthority?.isProtectionEnabled()) {
+        const result = await this.fsAuthority.requestFsOp("rename", from, to);
+        if (!result.ok) {
+          this.fsAuthority.notifyFsBlocked(
+            result.reason ?? "That file is locked by another collaborator."
+          );
+          await this.reconcileRejectedRename(from, to, newUri, oldUri);
+          this.deleteSnapshots.delete(from);
+          continue;
+        }
+        this.deleteSnapshots.delete(from);
+        continue;
+      }
+      const renamed = renameEntry(this.ydoc, from, to);
+      if (!renamed.ok) {
+        if (renamed.reason === "occupied") {
           void vscode.window.showWarningMessage(
             `CodeSync could not rename ${from} to ${to} because that path is already shared.`
           );
@@ -437,18 +535,92 @@ export class ProjectWorkspace implements vscode.Disposable {
         await this.revertLocalRename(newUri, oldUri);
         continue;
       }
-      if (result.id) {
-        this.bindings.get(result.id)?.dispose();
-        this.bindings.delete(result.id);
-        const opened = vscode.workspace.textDocuments.find(
-          (document) => document.uri.toString() === newUri.toString()
-        );
-        if (opened) {
-          void this.bindIfShared(opened);
-        }
-        this.syncActiveEditor(vscode.window.activeTextEditor);
-      }
+      this.afterLocalRename(from, to, newUri);
     }
+  }
+
+  private afterLocalRename(
+    _from: string,
+    _to: string,
+    newUri: vscode.Uri
+  ): void {
+    const entry = findEntryByPath(this.ydoc, this.relativePath(newUri) ?? "");
+    if (!entry) {
+      return;
+    }
+    this.bindings.get(entry.id)?.dispose();
+    this.bindings.delete(entry.id);
+    const opened = vscode.workspace.textDocuments.find(
+      (document) => document.uri.toString() === newUri.toString()
+    );
+    if (opened) {
+      void this.bindIfShared(opened);
+    }
+    this.syncActiveEditor(vscode.window.activeTextEditor);
+  }
+
+  private snapshotSubtree(
+    path: string
+  ): { path: string; kind: "file" | "dir"; content?: string }[] {
+    return entriesAffectedByFsPath(this.ydoc, path).map((entry) => ({
+      path: entry.path,
+      kind: entry.kind === "dir" ? "dir" : "file",
+      content:
+        entry.kind === "file" && !entry.binary && !entry.omitted
+          ? getFileText(this.ydoc, entry.id)?.toString()
+          : undefined
+    }));
+  }
+
+  private async restoreSubtree(path: string): Promise<void> {
+    const snapshot =
+      this.deleteSnapshots.get(path) ?? this.snapshotSubtree(path);
+    const ordered = [...snapshot].sort(
+      (a, b) => a.path.split("/").length - b.path.split("/").length
+    );
+    this.applyingRemote = true;
+    try {
+      for (const item of ordered) {
+        const uri = this.uriFor(item.path);
+        if (item.kind === "dir") {
+          await vscode.workspace.fs.createDirectory(uri);
+          continue;
+        }
+        if (item.content === undefined) {
+          continue;
+        }
+        const bytes = new TextEncoder().encode(item.content);
+        await vscode.workspace.fs.writeFile(uri, bytes);
+      }
+    } catch (error) {
+      void vscode.window.showWarningMessage(
+        `CodeSync could not restore ${path} after a blocked delete. ${error instanceof Error ? error.message : String(error)}`
+      );
+    } finally {
+      this.applyingRemote = false;
+    }
+  }
+
+  /**
+   * After a blocked Explorer rename, restore disk to the authoritative
+   * Yjs path. If another collaborator already won a concurrent rename,
+   * do not recreate the stale source path — drop the unauthorized dest
+   * and let the manifest materialize the winner.
+   */
+  private async reconcileRejectedRename(
+    from: string,
+    to: string,
+    newUri: vscode.Uri,
+    oldUri: vscode.Uri
+  ): Promise<void> {
+    const sourceStillShared = Boolean(findEntryByPath(this.ydoc, from));
+    const destShared = Boolean(findEntryByPath(this.ydoc, to));
+    if (sourceStillShared) {
+      await this.revertLocalRename(newUri, oldUri);
+    } else if (!destShared) {
+      await this.deleteUri(newUri);
+    }
+    this.enqueueManifest();
   }
 
   /**

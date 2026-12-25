@@ -106,8 +106,9 @@ Extend synchronization beyond individual documents to support shared development
 CodeSync includes an optional line-level or range-level locking mechanism designed to prevent conflicting modifications to actively edited code.
 
 - Assign temporary editing locks to collaborators (server-issued owner IDs, not display names)
+- Whole-file locks give the owner exclusive edit, rename, move, and delete control
 - Highlight protected code regions using collaborator colors
-- Reject unauthorized Yjs updates before they become shared state
+- Reject unauthorized Yjs updates and blocked filesystem ops before they become shared state
 - Automatically release inactive or disconnected locks
 - Keep unrestricted Yjs editing when the mode is off
 
@@ -700,7 +701,9 @@ VS Code B  <--lock state----- |  MESSAGE_LOCK=4 JSON frames on the same WebSocke
 
 Yjs binary updates do not carry a trustworthy user-intent range or a stable author identity. A naive design that broadcasts Bob’s update and then tries to undo it in the UI is not enforcement: the unauthorized ops would already be shared CRDT state.
 
-When protection is on, the room intercepts client `MESSAGE_SYNC` **updates** and **sync step 2** (both can inject ops). It trial-applies the payload on a copy of the in-memory `Y.Doc`, computes the changed `[start, oldEnd)` span for each `Y.Text` via longest common prefix/suffix, and compares that span to locks decoded from **pre-update** Yjs relative positions. Unauthorized **text** payloads and non-owner **deletes** of a locked file are not applied and are not broadcast. **Rename and move** only update path metadata on the same stable file id, so they are accepted even while the file is locked. Authorized payloads follow the existing persist-then-broadcast path.
+When protection is on, the room intercepts client `MESSAGE_SYNC` **updates** and **sync step 2** (both can inject ops). It trial-applies the payload on a copy of the in-memory `Y.Doc`, computes the changed `[start, oldEnd)` span for each `Y.Text` via longest common prefix/suffix, and compares that span to locks decoded from **pre-update** Yjs relative positions. Unauthorized **text** payloads, non-owner **deletes**, and non-owner **rename/move** of a whole-file-locked path (including parent folders) are not applied and are not broadcast.
+
+Explorer rename/delete cannot be cancelled by VS Code (`onWillRenameFiles` / `onWillDeleteFiles` only delay the gesture). While protection is on, the extension **does not write path/delete metadata into Yjs itself**. It asks the server (`fs-op`). The server applies `renameEntry` / `deleteEntry` on the room document only after the lock check. If the operation is rejected, the originator restores the previous local path or file bytes from the shared Yjs snapshot. Peers never see a rejected update.
 
 Honest VS Code clients also refuse to write Yjs when the local editor change intersects a lock they do not own, and they revert the buffer. That keeps the originator’s `Y.Doc` clean. Server rejection is still the authority for shared state: a client that bypasses the editor (or a test that inserts into `Y.Text` directly) cannot make other collaborators accept the edit.
 
@@ -722,6 +725,7 @@ Lock frames are JSON after a y-websocket-style varuint type. y-websocket ignores
 | `acquire` | client → server | file or range; server replies `result` with the same `requestId` |
 | `release` | client → server | owner only |
 | `renew` | client → server | extends `expiresAt` for locks this owner still holds |
+| `fs-op` / `fs-result` | client ⇄ server | rename or delete while protection is on; server mutates the manifest |
 | `rejected-update` | server → originator | unauthorized Yjs write was dropped |
 
 Lock records are **ephemeral and in-memory**. They are not PostgreSQL rows. A server restart restores Yjs text from BYTEA and starts with protection **off** and no locks. Rejoining clients receive the current `hello` + `state`.
@@ -732,9 +736,10 @@ Lock records are **ephemeral and in-memory**. They are not PostgreSQL rows. A se
 | --- | --- | --- |
 | Target | Stable file id (`f-…` in project sessions, `"content"` in file sessions) | Same file id plus Yjs relative start/end |
 | Conflict | Any other lock on that file | Overlapping range, or another collaborator’s file lock |
-| Owner | Edits normally | Edits the range and the rest of the file |
-| Others | Can read and navigate; cannot insert, replace, delete, or delete the file | Can edit outside `[start, end)`; cannot touch the range or delete the file |
-| Rename / move | Allowed for every collaborator. Path metadata updates; the lock stays on the same `fileId` | Allowed. The lock stays on the same `fileId` |
+| Owner | Edit, rename, move, delete, unlock | Edit the range and the rest of the file; rename/move; unlock |
+| Others | Read/open only. Edit, rename, move, and delete are blocked | Edit outside `[start, end)`. Rename/move allowed. Delete blocked |
+| Rename / move | Owner only. The lock stays on the same `fileId` | Allowed. The lock stays on the same `fileId` |
+| Parent folder | Non-owner cannot rename, move, or delete a folder that contains this lock | Non-owner cannot delete a folder that contains this lock |
 
 **Boundary semantics** are half-open `[start, end)`:
 
@@ -763,8 +768,10 @@ Locks last **45 seconds** and the owner renews every **15 seconds** while connec
 | Enforced by the server (shared state) | Client-only (UX) |
 | --- | --- |
 | Rejecting unauthorized `Y.Text` inserts/deletes/replaces against file and range locks | Editor revert and disabled-feeling typing |
-| Rejecting non-owner delete of a locked file | Decorations, status bar, Locks view |
-| Atomic first-writer-wins acquire on one Node event loop | Command palette copy |
+| Rejecting non-owner whole-file rename, move, and delete (including parent folders) | Explorer rollback to the authoritative path/bytes |
+| Rejecting non-owner delete of a file that holds a range lock | Decorations, status bar, Locks view |
+| Applying allowed rename/delete on the room `Y.Doc` (`fs-op`) | Warning when a blocked Explorer gesture is reverted |
+| Atomic first-writer-wins acquire vs `fs-op` on one Node event loop | Command palette copy |
 
 Not claimed as security-grade access control: any client can enable/disable protection; owner ids last only for the connection; a client that already applied unauthorized ops locally may diverge until it rejoins with a fresh `Y.Doc`.
 
@@ -787,9 +794,11 @@ Do **not** treat these steps as already passed. Confirm them yourself.
 11. Bob selects an overlapping range and runs **Lock Selected Lines**. He should get a conflict, not a second lock.
 12. Close Roshan’s window (or Leave). After disconnect, Bob’s Locks view should drop Roshan’s locks.
 13. Leave and rejoin from Bob. He should receive the current protection flag and remaining locks.
-14. With Roshan’s lock held, **Bob** renames the locked file in the Explorer (for example `src/main.ts` → `src/app.ts`). **Both** windows must show the new name. The Locks view still lists that file. Bob still cannot edit its contents; Roshan can.
-15. Roshan unlocks. Bob can edit the renamed file. Delete it from either side; the other workspace must remove the same path, not a leftover original name.
-16. **CodeSync: Disable Protected Editing**. Locks clear. Unrestricted collaboration returns.
+14. Create `src/lockTest.ts` (or use `src/main.ts`). Roshan: **Lock Current File**.
+15. Bob tries to **rename** it in the Explorer. He should see a warning. **Both** windows must still show the original name. No extra renamed copy.
+16. Bob tries to **delete** it. Both windows still show the file with its original contents.
+17. Roshan unlocks. Bob renames it; both windows show the new name. Bob deletes it; both windows remove it.
+18. **CodeSync: Disable Protected Editing**. Locks clear. Unrestricted collaboration returns.
 
 Single-file sessions (`shared.txt`) support the same lock commands; the lock target id is the shared `content` text.
 
@@ -820,8 +829,10 @@ Automated coverage for enable/disable, file and range acquire, overlap, unauthor
 - A Yjs update that changes several disjoint regions is checked as one prefix/suffix span per file. Mixing a locked-region edit with an outside edit in the same payload is rejected entirely.
 - Clients that write Yjs without the editor gate (tests, custom sockets) keep extra ops locally when the server rejects them. Those replicas diverge until they open a new `Y.Doc` (Leave and rejoin). Honest VS Code clients do not write those ops.
 - Relative positions can fail to decode if the locked text was deleted by the owner; the lock then covers nothing until it expires or is released.
-- Range enforcement inspects `Y.Text` contents and project entry deletes. Rename/move of a locked file is a path-metadata update on the same file id and is accepted. The checker does not interpret arbitrary CRDT item metadata inside a Yjs update as a user-authored range.
-- VS Code applies Explorer rename/move on disk before CodeSync sees the event. If the shared manifest rejects the operation (occupied path), CodeSync restores the previous local path. A server-rejected **text** update can still leave a dishonest Y.Doc replica diverged until Leave/rejoin.
+- Range enforcement inspects `Y.Text` contents plus project entry delete/rename. It does not interpret arbitrary CRDT item metadata inside a Yjs update as a user-authored range.
+- `onWillRenameFiles` / `onWillDeleteFiles` **cannot cancel** an Explorer gesture; they only delay it. CodeSync restores the authoritative path or file bytes afterward. There can be a brief flash of the rejected name.
+- External tools (Finder, terminal `mv`/`rm`) do not fire `onWill*` events. CodeSync still handles `onDid*` by asking the server and rolling back, but a tool that keeps rewriting the disk can fight the restore.
+- Clients that write path/delete metadata into Yjs themselves while protection is on (bypassing `fs-op`) have those updates rejected and can diverge until Leave/rejoin. The VS Code extension does not write those ops.
 
 ---
 

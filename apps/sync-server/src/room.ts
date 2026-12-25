@@ -2,8 +2,12 @@ import {
   DEFAULT_LOCK_LEASE_MS,
   DEFAULT_LOCK_RENEW_MS,
   decodeLockMessage,
+  deleteEntry,
   encodeLockMessage,
+  entriesAffectedByFsPath,
+  FS_ORIGIN,
   generateOwnerId,
+  renameEntry,
   MAX_AWARENESS_UPDATE_BYTES,
   MESSAGE_AWARENESS,
   MESSAGE_LOCK,
@@ -389,9 +393,79 @@ export class CollaborationRoom {
         this.locks.renew(ownerId, message.lockIds);
         this.broadcastLockState();
         break;
+      case "fs-op":
+        this.handleFsOp(socket, ownerId, message);
+        break;
       default:
         break;
     }
+  }
+
+  private handleFsOp(
+    socket: WebSocket,
+    ownerId: string,
+    message: Extract<LockMessage, { type: "fs-op" }>
+  ): void {
+    const verdict = this.locks.checkFsOp(
+      this.doc,
+      ownerId,
+      message.op,
+      message.from
+    );
+    if (!verdict.ok) {
+      this.sendLockMessage(socket, {
+        type: "fs-result",
+        requestId: message.requestId,
+        ok: false,
+        reason: verdict.reason,
+        from: message.from,
+        to: message.to
+      });
+      return;
+    }
+
+    if (message.op === "rename") {
+      if (!message.to) {
+        this.sendLockMessage(socket, {
+          type: "fs-result",
+          requestId: message.requestId,
+          ok: false,
+          reason: "Rename requires a destination path.",
+          from: message.from
+        });
+        return;
+      }
+      let renamed: { ok: boolean; reason?: string } = { ok: false };
+      this.doc.transact(() => {
+        renamed = renameEntry(this.doc, message.from, message.to ?? "");
+      }, FS_ORIGIN);
+      this.sendLockMessage(socket, {
+        type: "fs-result",
+        requestId: message.requestId,
+        ok: renamed.ok,
+        reason: renamed.reason,
+        from: message.from,
+        to: message.to
+      });
+      return;
+    }
+
+    const affected = entriesAffectedByFsPath(this.doc, message.from);
+    this.doc.transact(() => {
+      deleteEntry(this.doc, message.from);
+    }, FS_ORIGIN);
+    if (affected.length > 0) {
+      for (const entry of affected) {
+        this.locks.dropFile(entry.id);
+      }
+      this.broadcastLockState();
+    }
+    this.sendLockMessage(socket, {
+      type: "fs-result",
+      requestId: message.requestId,
+      ok: true,
+      from: message.from
+    });
   }
 
   private refreshOwnerLabel(socket: WebSocket): void {

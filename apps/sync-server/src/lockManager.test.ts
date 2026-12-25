@@ -3,6 +3,7 @@ import {
   deleteEntry,
   encodeRange,
   findEntryByPath,
+  getFileText,
   importLocalTree,
   renameEntry,
   YTEXT_FIELD
@@ -189,7 +190,7 @@ describe("LockManager", () => {
     );
   });
 
-  it("allows another collaborator to rename or move a locked file", () => {
+  it("rejects another collaborator's rename or move of a whole-file lock", () => {
     const mgr = new LockManager();
     mgr.enable();
     const doc = new Y.Doc();
@@ -199,16 +200,45 @@ describe("LockManager", () => {
     const fileId = findEntryByPath(doc, "src/main.ts")?.id ?? "";
     expect(mgr.acquire("own-a", fileId, "file", doc).ok).toBe(true);
 
+    expect(mgr.checkFsOp(doc, "own-b", "rename", "src/main.ts").ok).toBe(false);
     const rename = updateFrom(doc, (clone) => {
       expect(renameEntry(clone, "src/main.ts", "src/app.ts").ok).toBe(true);
     });
-    expect(mgr.evaluateUpdate(doc, rename, "own-b").ok).toBe(true);
+    expect(mgr.evaluateUpdate(doc, rename, "own-b").ok).toBe(false);
 
-    Y.applyUpdate(doc, rename);
-    const move = updateFrom(doc, (clone) => {
-      expect(renameEntry(clone, "src/app.ts", "lib/app.ts").ok).toBe(true);
-    });
-    expect(mgr.evaluateUpdate(doc, move, "own-b").ok).toBe(true);
+    expect(mgr.checkFsOp(doc, "own-a", "rename", "src/main.ts").ok).toBe(true);
+    expect(mgr.evaluateUpdate(doc, rename, "own-a").ok).toBe(true);
+  });
+
+  it("allows renaming a file that only has a range lock", () => {
+    const mgr = new LockManager();
+    mgr.enable();
+    const doc = new Y.Doc();
+    importLocalTree(doc, [
+      { path: "src/main.ts", kind: "file", content: "AAAA\nBBBB\nCCCC" }
+    ]);
+    const fileId = findEntryByPath(doc, "src/main.ts")?.id ?? "";
+    const text = getFileText(doc, fileId);
+    expect(
+      mgr.acquire("own-a", fileId, "range", doc, encodeRange(text!, 5, 9)).ok
+    ).toBe(true);
+    expect(mgr.checkFsOp(doc, "own-b", "rename", "src/main.ts").ok).toBe(true);
+    expect(mgr.checkFsOp(doc, "own-b", "delete", "src/main.ts").ok).toBe(false);
+  });
+
+  it("rejects renaming a folder that contains another collaborator's file lock", () => {
+    const mgr = new LockManager();
+    mgr.enable();
+    const doc = new Y.Doc();
+    importLocalTree(doc, [
+      { path: "src/main.ts", kind: "file", content: "main" },
+      { path: "src/utils.ts", kind: "file", content: "utils" }
+    ]);
+    const fileId = findEntryByPath(doc, "src/main.ts")?.id ?? "";
+    expect(mgr.acquire("own-a", fileId, "file", doc).ok).toBe(true);
+    expect(mgr.checkFsOp(doc, "own-b", "rename", "src").ok).toBe(false);
+    expect(mgr.checkFsOp(doc, "own-b", "delete", "src").ok).toBe(false);
+    expect(mgr.checkFsOp(doc, "own-a", "rename", "src").ok).toBe(true);
   });
 
   it("still rejects deleting a file locked by another collaborator", () => {

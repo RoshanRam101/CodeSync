@@ -22,6 +22,32 @@ export class ProjectTree {
     this.pull();
   }
 
+  /**
+   * Explorer-style rename: disk moves first. If the server/manifest
+   * rejects the op, revert disk and do not write Yjs.
+   */
+  exploreRename(
+    from: string,
+    to: string,
+    authorized: boolean
+  ): { ok: boolean; reverted: boolean } {
+    const moved = this.moveLocal(from, to);
+    if (!moved.ok) {
+      return { ok: false, reverted: false };
+    }
+    if (!authorized) {
+      this.restoreLocal(moved);
+      return { ok: false, reverted: true };
+    }
+    const result = renameEntry(this.ydoc, from, to);
+    if (!result.ok) {
+      this.restoreLocal(moved);
+      return { ok: false, reverted: true };
+    }
+    this.pull();
+    return { ok: true, reverted: false };
+  }
+
   localRename(
     from: string,
     to: string
@@ -45,6 +71,34 @@ export class ProjectTree {
     }
     this.pull();
     return { ok: true, id: result.id, reverted: false };
+  }
+
+  private moveLocal(
+    from: string,
+    to: string
+  ): { ok: boolean; from: string; to: string; content: string; displaced?: string } {
+    const content = this.files.get(from);
+    if (content === undefined) {
+      return { ok: false, from, to, content: "" };
+    }
+    const displaced = this.files.get(to);
+    this.files.delete(from);
+    this.files.set(to, content);
+    return { ok: true, from, to, content, displaced };
+  }
+
+  private restoreLocal(moved: {
+    from: string;
+    to: string;
+    content: string;
+    displaced?: string;
+  }): void {
+    this.files.set(moved.from, moved.content);
+    if (moved.displaced === undefined) {
+      this.files.delete(moved.to);
+    } else {
+      this.files.set(moved.to, moved.displaced);
+    }
   }
 
   pull(): void {

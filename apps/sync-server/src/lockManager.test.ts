@@ -1,6 +1,10 @@
 import {
   FILE_SESSION_LOCK_ID,
+  deleteEntry,
   encodeRange,
+  findEntryByPath,
+  importLocalTree,
+  renameEntry,
   YTEXT_FIELD
 } from "@codesync/shared";
 import { describe, expect, it } from "vitest";
@@ -184,4 +188,51 @@ describe("LockManager", () => {
       true
     );
   });
+
+  it("allows another collaborator to rename or move a locked file", () => {
+    const mgr = new LockManager();
+    mgr.enable();
+    const doc = new Y.Doc();
+    importLocalTree(doc, [
+      { path: "src/main.ts", kind: "file", content: "main" }
+    ]);
+    const fileId = findEntryByPath(doc, "src/main.ts")?.id ?? "";
+    expect(mgr.acquire("own-a", fileId, "file", doc).ok).toBe(true);
+
+    const rename = updateFrom(doc, (clone) => {
+      expect(renameEntry(clone, "src/main.ts", "src/app.ts").ok).toBe(true);
+    });
+    expect(mgr.evaluateUpdate(doc, rename, "own-b").ok).toBe(true);
+
+    Y.applyUpdate(doc, rename);
+    const move = updateFrom(doc, (clone) => {
+      expect(renameEntry(clone, "src/app.ts", "lib/app.ts").ok).toBe(true);
+    });
+    expect(mgr.evaluateUpdate(doc, move, "own-b").ok).toBe(true);
+  });
+
+  it("still rejects deleting a file locked by another collaborator", () => {
+    const mgr = new LockManager();
+    mgr.enable();
+    const doc = new Y.Doc();
+    importLocalTree(doc, [
+      { path: "src/main.ts", kind: "file", content: "main" }
+    ]);
+    const fileId = findEntryByPath(doc, "src/main.ts")?.id ?? "";
+    expect(mgr.acquire("own-a", fileId, "file", doc).ok).toBe(true);
+    const update = updateFrom(doc, (clone) => {
+      deleteEntry(clone, "src/main.ts");
+    });
+    expect(mgr.evaluateUpdate(doc, update, "own-b").ok).toBe(false);
+  });
 });
+
+function updateFrom(doc: Y.Doc, mutate: (clone: Y.Doc) => void): Uint8Array {
+  const clone = new Y.Doc();
+  Y.applyUpdate(clone, Y.encodeStateAsUpdate(doc));
+  const vector = Y.encodeStateVector(doc);
+  mutate(clone);
+  const update = Y.encodeStateAsUpdate(clone, vector);
+  clone.destroy();
+  return update;
+}

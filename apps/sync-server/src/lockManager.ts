@@ -223,14 +223,10 @@ export class LockManager {
             dropFileIds: []
           };
         }
-        if (change.kind === "path" && lock.kind === "file") {
-          return {
-            ok: false,
-            reason: "Cannot rename a file that another collaborator has locked.",
-            fileId: change.fileId,
-            dropFileIds: []
-          };
-        }
+        // Path changes (rename/move) keep the stable file id and must be
+        // accepted. Rejecting them after a local VS Code Explorer rename
+        // diverges the two workspaces: the originator already moved the
+        // file on disk, but peers never receive the metadata update.
       }
     }
     return {

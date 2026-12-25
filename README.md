@@ -700,7 +700,7 @@ VS Code B  <--lock state----- |  MESSAGE_LOCK=4 JSON frames on the same WebSocke
 
 Yjs binary updates do not carry a trustworthy user-intent range or a stable author identity. A naive design that broadcasts Bob’s update and then tries to undo it in the UI is not enforcement: the unauthorized ops would already be shared CRDT state.
 
-When protection is on, the room intercepts client `MESSAGE_SYNC` **updates** and **sync step 2** (both can inject ops). It trial-applies the payload on a copy of the in-memory `Y.Doc`, computes the changed `[start, oldEnd)` span for each `Y.Text` via longest common prefix/suffix, and compares that span to locks decoded from **pre-update** Yjs relative positions. Unauthorized payloads are not applied to the room document and are not broadcast. Authorized payloads follow the existing persist-then-broadcast path.
+When protection is on, the room intercepts client `MESSAGE_SYNC` **updates** and **sync step 2** (both can inject ops). It trial-applies the payload on a copy of the in-memory `Y.Doc`, computes the changed `[start, oldEnd)` span for each `Y.Text` via longest common prefix/suffix, and compares that span to locks decoded from **pre-update** Yjs relative positions. Unauthorized **text** payloads and non-owner **deletes** of a locked file are not applied and are not broadcast. **Rename and move** only update path metadata on the same stable file id, so they are accepted even while the file is locked. Authorized payloads follow the existing persist-then-broadcast path.
 
 Honest VS Code clients also refuse to write Yjs when the local editor change intersects a lock they do not own, and they revert the buffer. That keeps the originator’s `Y.Doc` clean. Server rejection is still the authority for shared state: a client that bypasses the editor (or a test that inserts into `Y.Text` directly) cannot make other collaborators accept the edit.
 
@@ -734,7 +734,7 @@ Lock records are **ephemeral and in-memory**. They are not PostgreSQL rows. A se
 | Conflict | Any other lock on that file | Overlapping range, or another collaborator’s file lock |
 | Owner | Edits normally | Edits the range and the rest of the file |
 | Others | Can read and navigate; cannot insert, replace, delete, or delete the file | Can edit outside `[start, end)`; cannot touch the range or delete the file |
-| Rename | Follows the file id; a foreign **file** lock also blocks rename | Follows the file id; rename is allowed |
+| Rename / move | Allowed for every collaborator. Path metadata updates; the lock stays on the same `fileId` | Allowed. The lock stays on the same `fileId` |
 
 **Boundary semantics** are half-open `[start, end)`:
 
@@ -764,8 +764,7 @@ Locks last **45 seconds** and the owner renews every **15 seconds** while connec
 | --- | --- |
 | Rejecting unauthorized `Y.Text` inserts/deletes/replaces against file and range locks | Editor revert and disabled-feeling typing |
 | Rejecting non-owner delete of a locked file | Decorations, status bar, Locks view |
-| Rejecting non-owner rename of a **whole-file** lock | Command palette copy |
-| Atomic first-writer-wins acquire on one Node event loop | |
+| Atomic first-writer-wins acquire on one Node event loop | Command palette copy |
 
 Not claimed as security-grade access control: any client can enable/disable protection; owner ids last only for the connection; a client that already applied unauthorized ops locally may diverge until it rejoins with a fresh `Y.Doc`.
 
@@ -788,8 +787,9 @@ Do **not** treat these steps as already passed. Confirm them yourself.
 11. Bob selects an overlapping range and runs **Lock Selected Lines**. He should get a conflict, not a second lock.
 12. Close Roshan’s window (or Leave). After disconnect, Bob’s Locks view should drop Roshan’s locks.
 13. Leave and rejoin from Bob. He should receive the current protection flag and remaining locks.
-14. With a lock held, rename the locked file. The lock should still list the same file id / new path, and the other user still cannot edit it.
-15. **CodeSync: Disable Protected Editing**. Locks clear. Unrestricted collaboration returns.
+14. With Roshan’s lock held, **Bob** renames the locked file in the Explorer (for example `src/main.ts` → `src/app.ts`). **Both** windows must show the new name. The Locks view still lists that file. Bob still cannot edit its contents; Roshan can.
+15. Roshan unlocks. Bob can edit the renamed file. Delete it from either side; the other workspace must remove the same path, not a leftover original name.
+16. **CodeSync: Disable Protected Editing**. Locks clear. Unrestricted collaboration returns.
 
 Single-file sessions (`shared.txt`) support the same lock commands; the lock target id is the shared `content` text.
 
@@ -820,7 +820,8 @@ Automated coverage for enable/disable, file and range acquire, overlap, unauthor
 - A Yjs update that changes several disjoint regions is checked as one prefix/suffix span per file. Mixing a locked-region edit with an outside edit in the same payload is rejected entirely.
 - Clients that write Yjs without the editor gate (tests, custom sockets) keep extra ops locally when the server rejects them. Those replicas diverge until they open a new `Y.Doc` (Leave and rejoin). Honest VS Code clients do not write those ops.
 - Relative positions can fail to decode if the locked text was deleted by the owner; the lock then covers nothing until it expires or is released.
-- Range enforcement inspects `Y.Text` contents and project entry delete/rename. It does not attempt to interpret arbitrary CRDT item metadata inside a Yjs update as a user-authored range.
+- Range enforcement inspects `Y.Text` contents and project entry deletes. Rename/move of a locked file is a path-metadata update on the same file id and is accepted. The checker does not interpret arbitrary CRDT item metadata inside a Yjs update as a user-authored range.
+- VS Code applies Explorer rename/move on disk before CodeSync sees the event. If the shared manifest rejects the operation (occupied path), CodeSync restores the previous local path. A server-rejected **text** update can still leave a dishonest Y.Doc replica diverged until Leave/rejoin.
 
 ---
 

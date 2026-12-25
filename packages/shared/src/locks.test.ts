@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 import * as Y from "yjs";
-import { ensureFileText, importLocalTree } from "./project.js";
-import { YTEXT_FIELD } from "./protocol.js";
+import {
+  ensureFileText,
+  findEntryByPath,
+  importLocalTree,
+  renameEntry
+} from "./project.js";
+import { MESSAGE_LOCK, YTEXT_FIELD } from "./protocol.js";
 import {
   FILE_SESSION_LOCK_ID,
   changeViolatesLock,
@@ -10,13 +15,13 @@ import {
   decodeRange,
   encodeLockMessage,
   encodeRange,
+  inspectEntryChanges,
   inspectUpdate,
   peekMessageType,
   rangesOverlap,
   spanIntersectsLock,
   type EditingLock
 } from "./locks.js";
-import { MESSAGE_LOCK } from "./protocol.js";
 
 function fileLock(
   ownerId: string,
@@ -198,5 +203,22 @@ describe("inspectUpdate and enforcement helpers", () => {
     const changes = inspectUpdate(before, update ?? new Uint8Array());
     expect(changes).toHaveLength(1);
     expect(changes[0]?.fileId).toBe(aId);
+  });
+
+  it("classifies a rename as a path change, not a text change", () => {
+    const doc = new Y.Doc();
+    importLocalTree(doc, [
+      { path: "src/main.ts", kind: "file", content: "main" }
+    ]);
+    const fileId = findEntryByPath(doc, "src/main.ts")?.id ?? "";
+    const before = new Y.Doc();
+    Y.applyUpdate(before, Y.encodeStateAsUpdate(doc));
+    const vector = Y.encodeStateVector(doc);
+    expect(renameEntry(doc, "src/main.ts", "src/app.ts").ok).toBe(true);
+    const update = Y.encodeStateAsUpdate(doc, vector);
+    expect(inspectUpdate(before, update)).toEqual([]);
+    expect(inspectEntryChanges(before, update)).toEqual([
+      { fileId, kind: "path" }
+    ]);
   });
 });

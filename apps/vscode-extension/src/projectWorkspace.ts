@@ -52,7 +52,7 @@ export class ProjectWorkspace implements vscode.Disposable {
         this.onDeleted(event.files);
       }),
       vscode.workspace.onDidRenameFiles((event) => {
-        this.onRenamed(event.files);
+        void this.onRenamed(event.files);
       }),
       vscode.workspace.onDidOpenTextDocument((document) => {
         void this.bindIfShared(document);
@@ -411,9 +411,9 @@ export class ProjectWorkspace implements vscode.Disposable {
     }
   }
 
-  private onRenamed(
+  private async onRenamed(
     files: readonly { oldUri: vscode.Uri; newUri: vscode.Uri }[]
-  ): void {
+  ): Promise<void> {
     if (this.ignoreLocalFs()) {
       return;
     }
@@ -428,13 +428,16 @@ export class ProjectWorkspace implements vscode.Disposable {
         continue;
       }
       const result = renameEntry(this.ydoc, from, to);
-      if (!result.ok && result.reason === "occupied") {
-        void vscode.window.showWarningMessage(
-          `CodeSync could not rename ${from} to ${to} because that path is already shared.`
-        );
+      if (!result.ok) {
+        if (result.reason === "occupied") {
+          void vscode.window.showWarningMessage(
+            `CodeSync could not rename ${from} to ${to} because that path is already shared.`
+          );
+        }
+        await this.revertLocalRename(newUri, oldUri);
         continue;
       }
-      if (result.ok && result.id) {
+      if (result.id) {
         this.bindings.get(result.id)?.dispose();
         this.bindings.delete(result.id);
         const opened = vscode.workspace.textDocuments.find(
@@ -445,6 +448,27 @@ export class ProjectWorkspace implements vscode.Disposable {
         }
         this.syncActiveEditor(vscode.window.activeTextEditor);
       }
+    }
+  }
+
+  /**
+   * VS Code has already moved the file on disk before this event fires.
+   * If the shared manifest rejects the rename, put the local path back
+   * so this workspace cannot diverge from collaborators.
+   */
+  private async revertLocalRename(
+    newUri: vscode.Uri,
+    oldUri: vscode.Uri
+  ): Promise<void> {
+    this.applyingRemote = true;
+    try {
+      await vscode.workspace.fs.rename(newUri, oldUri, { overwrite: true });
+    } catch (error) {
+      void vscode.window.showWarningMessage(
+        `CodeSync could not restore ${this.relativePath(oldUri) ?? oldUri.fsPath} after a rejected rename. ${error instanceof Error ? error.message : String(error)}`
+      );
+    } finally {
+      this.applyingRemote = false;
     }
   }
 

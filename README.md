@@ -99,19 +99,19 @@ Extend synchronization beyond individual documents to support shared development
 
 ---
 
-## Advanced Features (Planned)
+## Advanced Features
 
 ### Protected Editing Mode
 
-CodeSync will introduce an optional line-level or range-level locking mechanism designed to prevent conflicting modifications to actively edited code.
+CodeSync includes an optional line-level or range-level locking mechanism designed to prevent conflicting modifications to actively edited code.
 
-- Assign temporary editing locks to users
+- Assign temporary editing locks to collaborators (server-issued owner IDs, not display names)
 - Highlight protected code regions using collaborator colors
-- Prevent unauthorized edits to locked regions
+- Reject unauthorized Yjs updates before they become shared state
 - Automatically release inactive or disconnected locks
-- Support lock requests and ownership transfers
+- Keep unrestricted Yjs editing when the mode is off
 
-Unlike conventional concurrent editing, Protected Editing Mode will provide explicit control over which developer can modify a particular code region.
+Unlike conventional concurrent editing, Protected Editing Mode provides explicit control over which collaborator can modify a particular code region. It is collaborative coordination, not identity-secure access control (Milestone 6).
 
 ### Version History and Recovery
 
@@ -286,11 +286,11 @@ While a device is offline, its local files cannot be updated remotely. CodeSync 
 - [x] Resolve offline synchronization edge cases (documented limits)
 
 ### Phase 6 — Protected Editing
-- [ ] Implement temporary line and range locks
-- [ ] Display protected regions using collaborator colors
-- [ ] Enforce lock ownership during edits
-- [ ] Implement lock expiration and renewal
-- [ ] Support optional protected and unrestricted editing modes
+- [x] Implement temporary line and range locks
+- [x] Display protected regions using collaborator colors
+- [x] Enforce lock ownership during edits
+- [x] Implement lock expiration and renewal
+- [x] Support optional protected and unrestricted editing modes
 
 ### Phase 7 — Reliability and Deployment
 - [ ] Implement authentication and workspace permissions
@@ -304,9 +304,9 @@ While a device is offline, its local files cannot be updated remotely. CodeSync 
 
 ## Project Status
 
-**Status: Milestone 4 complete (multi-file and multi-folder project collaboration)**
+**Status: Milestone 5 complete (optional protected editing mode)**
 
-The repository now contains a durable local prototype with collaborator awareness and project sessions:
+The repository now contains a durable local prototype with collaborator awareness, project sessions, and optional server-enforced locks:
 
 - TypeScript monorepo with a VS Code extension, Yjs WebSocket server, and shared libraries
 - Real-time collaborative editing of one selected file **or** an entire workspace
@@ -314,12 +314,13 @@ The repository now contains a durable local prototype with collaborator awarenes
 - Host-independent sessions backed by PostgreSQL
 - Server restart recovery of single-file documents and whole project trees
 - Named collaborators, remote carets, and file-scoped selection highlights
-- Status bar and Collaborators view for connection and presence
+- Status bar, Collaborators view, and Locks view
 - Offline Yjs edits that merge on reconnect while a session stays open
 - Shared file and folder create / rename / move / delete
-- Automated protocol, persistence, awareness, and project tests
+- Optional session-wide protected editing with whole-file and range locks
+- Automated protocol, persistence, awareness, project, and lock-enforcement tests
 
-Not in Milestone 4: protected editing, authentication, cloud hosting, browser IDE, Git, or version history.
+Not in Milestone 5: authentication, cloud hosting, browser IDE, Git, or version history.
 
 ---
 
@@ -333,7 +334,7 @@ CodeSync/
 │       ├── migrations/     # PostgreSQL schema
 │       └── src/            # rooms, stores, CLI
 ├── packages/
-│   └── shared/             # Protocol constants, IDs, Yjs text helpers, project model
+│   └── shared/             # Protocol constants, IDs, Yjs text helpers, project model, locks
 ├── tests/                  # Protocol and PostgreSQL integration tests
 ├── fixtures/               # Sample workspaces for two Extension Hosts
 ├── docker-compose.yml      # Local PostgreSQL 16
@@ -576,6 +577,13 @@ Restarting only the Node server must not wipe sessions. Restarting the Postgres 
 | `CodeSync: Join Project Collaboration` | Join a project session into a chosen local folder |
 | `CodeSync: Leave Project Collaboration` | Leave an active project session |
 | `CodeSync: Copy Project Session ID` | Copy the active **project** session ID |
+| `CodeSync: Enable Protected Editing` | Turn on session-wide lock enforcement (off by default) |
+| `CodeSync: Disable Protected Editing` | Release every lock and return to unrestricted Yjs |
+| `CodeSync: Lock Current File` | Reserve the active shared file for this collaborator |
+| `CodeSync: Lock Selected Lines` | Reserve the selected lines (expanded to full lines) |
+| `CodeSync: Unlock My File` | Release this collaborator's locks on the active file |
+| `CodeSync: Unlock My Selection` | Release this collaborator's locks that overlap the selection |
+| `CodeSync: Show Active Locks` | List current locks, owners, and remaining lease time |
 
 ---
 
@@ -674,7 +682,122 @@ Single-file commands and `shared.txt` still work for Milestone 1–3 checks.
 
 ---
 
-## Known Limitations (Milestone 4)
+## Milestone 5 Architecture
+
+Protected editing is **optional and off by default**. While it is off, CodeSync is the same unrestricted Yjs session as Milestones 1–4. Enabling it is a **session-wide** switch: every connected collaborator sees the same on/off state. Individual clients cannot believe protection is enabled while others believe it is disabled.
+
+```text
+VS Code A  --Yjs update-->  Sync Server
+                              |  if protection ON:
+                              |    trial-apply on a copy
+                              |    diff Y.Text spans vs locks
+                              |    reject: drop (no persist, no broadcast)
+                              |    accept: persist-then-broadcast (unchanged M2 path)
+VS Code B  <--lock state----- |  MESSAGE_LOCK=4 JSON frames on the same WebSocket
+```
+
+### Why the server must gate writes
+
+Yjs binary updates do not carry a trustworthy user-intent range or a stable author identity. A naive design that broadcasts Bob’s update and then tries to undo it in the UI is not enforcement: the unauthorized ops would already be shared CRDT state.
+
+When protection is on, the room intercepts client `MESSAGE_SYNC` **updates** and **sync step 2** (both can inject ops). It trial-applies the payload on a copy of the in-memory `Y.Doc`, computes the changed `[start, oldEnd)` span for each `Y.Text` via longest common prefix/suffix, and compares that span to locks decoded from **pre-update** Yjs relative positions. Unauthorized payloads are not applied to the room document and are not broadcast. Authorized payloads follow the existing persist-then-broadcast path.
+
+Honest VS Code clients also refuse to write Yjs when the local editor change intersects a lock they do not own, and they revert the buffer. That keeps the originator’s `Y.Doc` clean. Server rejection is still the authority for shared state: a client that bypasses the editor (or a test that inserts into `Y.Text` directly) cannot make other collaborators accept the edit.
+
+### Identities
+
+The server assigns `ownerId` (`own-…`) per WebSocket. Acquire, release, renew, and enforcement use that id. Awareness display names are UI labels only. Two collaborators named Bob receive different owner ids; one cannot release or edit through the other’s lock.
+
+This is **collaborative coordination**, not authentication. Any connected client can enable or disable protection. Milestone 6 is required before treating locks as access control.
+
+### Lock protocol (`MESSAGE_LOCK = 4`)
+
+Lock frames are JSON after a y-websocket-style varuint type. y-websocket ignores unknown types, so the extension wraps `provider.ws.onmessage` and re-hooks on reconnect.
+
+| Message | Direction | Role |
+| --- | --- | --- |
+| `hello` | server → client | `ownerId`, `leaseMs` (45s), `renewMs` (15s) |
+| `state` | server → all | `protectionEnabled`, current locks, server `now` |
+| `enable` / `disable` | client → server | session-wide switch; disable releases every lock |
+| `acquire` | client → server | file or range; server replies `result` with the same `requestId` |
+| `release` | client → server | owner only |
+| `renew` | client → server | extends `expiresAt` for locks this owner still holds |
+| `rejected-update` | server → originator | unauthorized Yjs write was dropped |
+
+Lock records are **ephemeral and in-memory**. They are not PostgreSQL rows. A server restart restores Yjs text from BYTEA and starts with protection **off** and no locks. Rejoining clients receive the current `hello` + `state`.
+
+### Whole-file and range behavior
+
+| | Whole-file | Range |
+| --- | --- | --- |
+| Target | Stable file id (`f-…` in project sessions, `"content"` in file sessions) | Same file id plus Yjs relative start/end |
+| Conflict | Any other lock on that file | Overlapping range, or another collaborator’s file lock |
+| Owner | Edits normally | Edits the range and the rest of the file |
+| Others | Can read and navigate; cannot insert, replace, delete, or delete the file | Can edit outside `[start, end)`; cannot touch the range or delete the file |
+| Rename | Follows the file id; a foreign **file** lock also blocks rename | Follows the file id; rename is allowed |
+
+**Boundary semantics** are half-open `[start, end)`:
+
+- Insertion at the lock start is blocked.
+- Insertion at the lock end is allowed.
+- A delete/replace that overlaps the range is blocked.
+- Lock Selected Lines expands the VS Code selection to full lines before encoding relative positions.
+
+Insertions **before** a protected range move the range with the text because locks store Yjs relative positions, not raw offsets.
+
+### Lease, disconnect, and cleanup
+
+Locks last **45 seconds** and the owner renews every **15 seconds** while connected. The room ticks expiration once a second. Disconnect **immediately** releases that socket’s locks (lease is the backup if `close` never fires). Disabling protected mode releases everything and notifies collaborators. Deleting a locked file (owner only) drops locks for that id.
+
+### UI
+
+- Status bar shows a lock icon while protection is on.
+- The **Locks** sidebar lists on/off state and each lock’s path, owner, kind, and remaining lease.
+- Protected ranges use collaborator-colored decorations (not labels inserted into the document).
+- Blocked edits show a short status-bar message; commands do not spam toasts.
+- Remote cursors and selections are unchanged.
+- Lock commands that run while protection is off explain why and offer **Enable Protected Editing**.
+
+### What is genuinely enforced vs advisory
+
+| Enforced by the server (shared state) | Client-only (UX) |
+| --- | --- |
+| Rejecting unauthorized `Y.Text` inserts/deletes/replaces against file and range locks | Editor revert and disabled-feeling typing |
+| Rejecting non-owner delete of a locked file | Decorations, status bar, Locks view |
+| Rejecting non-owner rename of a **whole-file** lock | Command palette copy |
+| Atomic first-writer-wins acquire on one Node event loop | |
+
+Not claimed as security-grade access control: any client can enable/disable protection; owner ids last only for the connection; a client that already applied unauthorized ops locally may diverge until it rejoins with a fresh `Y.Doc`.
+
+**Conservative span approximation.** One Yjs update can encode several edits. The checker uses a single prefix/suffix span per file. A batched update that mixes a locked-region change with an outside change is rejected as a whole. That is safer than broadcasting the locked portion.
+
+### Local testing (protected editing GUI)
+
+Do **not** treat these steps as already passed. Confirm them yourself.
+
+1. `npm run db:up` then `npm run start:server`.
+2. `npm run dev:hosts` — Workspace A (Roshan) and Workspace B (Bob).
+3. In A: **CodeSync: Start Project Collaboration**. In B: **Join Project Collaboration** with that ID.
+4. Edit freely. Unrestricted Yjs should still work; protection is off.
+5. Either window: **CodeSync: Enable Protected Editing**. Both Locks views should show it on. Status bar grows a lock icon.
+6. Roshan, with `src/main.ts` focused: **CodeSync: Lock Current File**. Bob should see the lock and a file highlight.
+7. Bob types in `src/main.ts`. The edit should revert; Roshan must not receive it. Status bar: locked by Roshan.
+8. Bob edits `src/utils.ts`. Roshan should see that change.
+9. Roshan: **CodeSync: Unlock My File**. Bob can edit `src/main.ts` again.
+10. Roshan selects a few lines in `src/main.ts`: **CodeSync: Lock Selected Lines**. Bob cannot modify that range and can edit another range in the same file.
+11. Bob selects an overlapping range and runs **Lock Selected Lines**. He should get a conflict, not a second lock.
+12. Close Roshan’s window (or Leave). After disconnect, Bob’s Locks view should drop Roshan’s locks.
+13. Leave and rejoin from Bob. He should receive the current protection flag and remaining locks.
+14. With a lock held, rename the locked file. The lock should still list the same file id / new path, and the other user still cannot edit it.
+15. **CodeSync: Disable Protected Editing**. Locks clear. Unrestricted collaboration returns.
+
+Single-file sessions (`shared.txt`) support the same lock commands; the lock target id is the shared `content` text.
+
+Automated coverage for enable/disable, file and range acquire, overlap, unauthorized rejection against the live WebSocket server, authorized acceptance, adjacent ranges, simultaneous acquire, renew/expire, disconnect, reconnect, same-name collaborators, rename, delete, multi-file isolation, server restart, awareness, and PostgreSQL (text persists, locks do not) lives in `tests/locks.test.ts`, `apps/sync-server/src/lockManager.test.ts`, and `packages/shared/src/locks.test.ts`. Isolated lock-manager tests are not the enforcement proof; the WebSocket suite is.
+
+---
+
+## Known Limitations (Milestone 5)
 
 - Binary files and files larger than 512 KB are not collaboratively merged. They may appear as omitted manifest entries.
 - Empty folders are synced when created during a live session. Git cannot store empty fixture directories, so they are not in `fixtures/`.
@@ -691,6 +814,13 @@ Single-file commands and `shared.txt` still work for Milestone 1–3 checks.
 - If two clients seed an empty **file** room at the exact same instant with different local files, Yjs will merge both inserts (possible duplication). Join sequentially after the first seed for predictable results.
 - Shared text is written into the editor buffer; project materialize also writes files to disk. File-session save-to-disk is still a normal VS Code save.
 - The development server has no authentication. Do not expose it or PostgreSQL on a public network. Compose binds Postgres to localhost:5432 for local use only.
+- Protected editing is coordination among connected clients, not authenticated access control. Anyone in the session can enable or disable it.
+- Display names are not lock identities. Owner ids are per connection; reconnecting creates a new id and does not keep previous locks.
+- Locks are not written to PostgreSQL. A server restart clears protection and all locks; document text is restored as in Milestone 2/4.
+- A Yjs update that changes several disjoint regions is checked as one prefix/suffix span per file. Mixing a locked-region edit with an outside edit in the same payload is rejected entirely.
+- Clients that write Yjs without the editor gate (tests, custom sockets) keep extra ops locally when the server rejects them. Those replicas diverge until they open a new `Y.Doc` (Leave and rejoin). Honest VS Code clients do not write those ops.
+- Relative positions can fail to decode if the locked text was deleted by the owner; the lock then covers nothing until it expires or is released.
+- Range enforcement inspects `Y.Text` contents and project entry delete/rename. It does not attempt to interpret arbitrary CRDT item metadata inside a Yjs update as a user-authored range.
 
 ---
 

@@ -13,6 +13,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "lib0": "^0.2.99",
     "yjs": "^13.6.21"
   }
 }

@@ -1,6 +1,15 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { YTEXT_FIELD } from "@codesync/shared";
+import {
+  decodeLockMessage,
+  encodeLockMessage,
+  generateRequestId,
+  peekMessageType,
+  MESSAGE_LOCK,
+  YTEXT_FIELD,
+  type LockMessage,
+  type LockView
+} from "@codesync/shared";
 import { PostgresDocumentStore } from "@codesync/sync-server";
 import WebSocket from "ws";
 import { WebsocketProvider } from "y-websocket";
@@ -37,6 +46,138 @@ export function connectClient(
       ydoc.destroy();
     }
   };
+}
+
+export interface LockInbox {
+  messages: LockMessage[];
+  ownerId?: string;
+  protectionEnabled: boolean;
+  locks: LockView[];
+}
+
+export function hookLockInbox(provider: WebsocketProvider): LockInbox {
+  const inbox: LockInbox = {
+    messages: [],
+    protectionEnabled: false,
+    locks: []
+  };
+
+  const hook = (): void => {
+    const ws = providerSocket(provider);
+    if (!ws || (ws as { __codesyncLock?: boolean }).__codesyncLock) {
+      return;
+    }
+    (ws as { __codesyncLock?: boolean }).__codesyncLock = true;
+    const previous = ws.onmessage;
+    ws.onmessage = (event: { data: unknown }) => {
+      const bytes = toMessageBytes(event.data);
+      if (bytes && peekMessageType(bytes) === MESSAGE_LOCK) {
+        const parsed = decodeLockMessage(bytes);
+        if (parsed) {
+          inbox.messages.push(parsed);
+          if (parsed.type === "hello") {
+            inbox.ownerId = parsed.ownerId;
+          }
+          if (parsed.type === "state") {
+            inbox.protectionEnabled = parsed.protectionEnabled;
+            inbox.locks = parsed.locks;
+          }
+        }
+        return;
+      }
+      if (typeof previous === "function") {
+        previous.call(ws, event);
+      }
+    };
+  };
+
+  hook();
+  provider.on("status", (event: { status: string }) => {
+    if (event.status === "connected") {
+      hook();
+    }
+  });
+  return inbox;
+}
+
+export function sendLock(
+  provider: WebsocketProvider,
+  message: LockMessage
+): void {
+  const ws = providerSocket(provider);
+  if (!ws || ws.readyState !== 1) {
+    throw new Error("WebSocket is not open");
+  }
+  ws.send(encodeLockMessage(message));
+}
+
+export async function enableProtection(
+  provider: WebsocketProvider,
+  inbox: LockInbox
+): Promise<void> {
+  sendLock(provider, { type: "enable" });
+  await waitFor(
+    () => inbox.protectionEnabled,
+    8_000,
+    "Timed out waiting for protected editing to enable"
+  );
+}
+
+export async function acquireLock(
+  provider: WebsocketProvider,
+  inbox: LockInbox,
+  fileId: string,
+  kind: "file" | "range",
+  range?: { start: number[]; end: number[] }
+): Promise<Extract<LockMessage, { type: "result" }>> {
+  const requestId = generateRequestId();
+  sendLock(provider, {
+    type: "acquire",
+    requestId,
+    fileId,
+    kind,
+    range
+  });
+  await waitFor(
+    () =>
+      inbox.messages.some(
+        (message) => message.type === "result" && message.requestId === requestId
+      ),
+    8_000,
+    "Timed out waiting for lock acquire result"
+  );
+  const result = inbox.messages.find(
+    (message) => message.type === "result" && message.requestId === requestId
+  );
+  if (!result || result.type !== "result") {
+    throw new Error("Missing lock result");
+  }
+  return result;
+}
+
+function providerSocket(
+  provider: WebsocketProvider
+): { onmessage: ((event: { data: unknown }) => void) | null; send: (data: Uint8Array) => void; readyState: number } | null {
+  return (provider as unknown as {
+    ws?: {
+      onmessage: ((event: { data: unknown }) => void) | null;
+      send: (data: Uint8Array) => void;
+      readyState: number;
+    };
+  }).ws ?? null;
+}
+
+function toMessageBytes(data: unknown): Uint8Array | null {
+  if (data instanceof Uint8Array) {
+    return data;
+  }
+  if (data instanceof ArrayBuffer) {
+    return new Uint8Array(data);
+  }
+  if (typeof Buffer !== "undefined" && Buffer.isBuffer(data)) {
+    return new Uint8Array(data);
+  }
+  return null;
 }
 
 export function waitForSync(

@@ -1,6 +1,10 @@
 import {
+  FILE_SESSION_LOCK_ID,
   SESSION_KIND_PROJECT,
+  findEntryById,
+  findEntryByPath,
   generateSessionId,
+  getFileText,
   isValidSessionId,
   normalizeSessionId,
   roomNameForSession,
@@ -12,6 +16,8 @@ import WebSocket from "ws";
 import { WebsocketProvider } from "y-websocket";
 import * as Y from "yjs";
 import { CollaboratorsView } from "./collaboratorsView.js";
+import { LocksView } from "./locksView.js";
+import { ProtectionController } from "./protection.js";
 import {
   getConfiguredDisplayName,
   getExcludePatterns,
@@ -58,12 +64,15 @@ type ActiveSession = FileSession | ProjectSession;
 export class SessionController implements vscode.Disposable {
   private session: ActiveSession | undefined;
   private readonly disposables: vscode.Disposable[] = [];
+  private readonly protection: ProtectionController;
 
   constructor(
     private readonly context: vscode.ExtensionContext,
     private readonly statusBar: StatusBarController,
-    private readonly collaboratorsView: CollaboratorsView
+    private readonly collaboratorsView: CollaboratorsView,
+    private readonly locksView: LocksView
   ) {
+    this.protection = new ProtectionController(() => this.refreshPresenceUi());
     this.disposables.push(
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (
@@ -290,6 +299,7 @@ export class SessionController implements vscode.Disposable {
     this.session = undefined;
     if (!current) {
       this.collaboratorsView.reset();
+      this.locksView.reset();
       this.statusBar.reset("Session ended");
       return;
     }
@@ -297,9 +307,11 @@ export class SessionController implements vscode.Disposable {
     current.presence.dispose();
     current.project?.dispose();
     current.binding?.dispose();
+    this.protection.detach();
     current.provider.destroy();
     current.ydoc.destroy();
     this.collaboratorsView.reset();
+    this.locksView.reset();
     this.statusBar.reset("Session ended");
     if (!reason) {
       await vscode.window.showInformationMessage(
@@ -310,9 +322,51 @@ export class SessionController implements vscode.Disposable {
 
   dispose(): void {
     void this.leave();
+    this.protection.dispose();
     for (const disposable of this.disposables) {
       disposable.dispose();
     }
+  }
+
+  async enableProtectedEditing(): Promise<void> {
+    await this.protection.enable();
+  }
+
+  async disableProtectedEditing(): Promise<void> {
+    await this.protection.disable();
+  }
+
+  async lockCurrentFile(): Promise<void> {
+    const ctx = this.currentFileContext();
+    await this.protection.lockCurrentFile(ctx?.fileId);
+  }
+
+  async lockSelectedLines(): Promise<void> {
+    const ctx = this.currentFileContext();
+    await this.protection.lockSelection(
+      ctx?.fileId,
+      ctx?.document,
+      ctx?.selection,
+      ctx?.ytext
+    );
+  }
+
+  async unlockMyFile(): Promise<void> {
+    const ctx = this.currentFileContext();
+    await this.protection.unlockMyFile(ctx?.fileId);
+  }
+
+  async unlockMySelection(): Promise<void> {
+    const ctx = this.currentFileContext();
+    await this.protection.unlockMySelection(
+      ctx?.fileId,
+      ctx?.document,
+      ctx?.selection
+    );
+  }
+
+  async showActiveLocks(): Promise<void> {
+    await this.protection.showActiveLocks();
   }
 
   private async confirmLeaveExisting(): Promise<boolean> {
@@ -397,7 +451,10 @@ export class SessionController implements vscode.Disposable {
     const roomName = roomNameForSession(options.sessionId);
     const ydoc = new Y.Doc();
     const ytext = ydoc.getText(YTEXT_FIELD);
-    const binding = new DocumentBinding(options.editor.document.uri, ydoc, ytext);
+    const binding = new DocumentBinding(options.editor.document.uri, ydoc, ytext, {
+      fileId: FILE_SESSION_LOCK_ID,
+      guard: this.protection
+    });
 
     this.statusBar.setState({
       status: "connecting",
@@ -406,6 +463,7 @@ export class SessionController implements vscode.Disposable {
     });
 
     const provider = this.createProvider(serverUrl, roomName, ydoc);
+    this.attachProtection(provider, ydoc);
     const presence = new PresenceController(
       options.editor.document.uri,
       ydoc,
@@ -468,6 +526,7 @@ export class SessionController implements vscode.Disposable {
     });
 
     const provider = this.createProvider(serverUrl, roomName, ydoc);
+    this.attachProtection(provider, ydoc);
     const presence = new PresenceController(
       undefined,
       ydoc,
@@ -481,7 +540,8 @@ export class SessionController implements vscode.Disposable {
       ydoc,
       presence,
       getExcludePatterns(),
-      options.seed ? "host" : "joiner"
+      options.seed ? "host" : "joiner",
+      this.protection
     );
 
     const session: ProjectSession = {
@@ -586,9 +646,11 @@ export class SessionController implements vscode.Disposable {
     session.presence.dispose();
     session.project?.dispose();
     session.binding?.dispose();
+    this.protection.detach();
     session.provider.destroy();
     session.ydoc.destroy();
     this.collaboratorsView.reset();
+    this.locksView.reset();
     this.statusBar.setState({
       status: "error",
       sessionId,
@@ -603,13 +665,17 @@ export class SessionController implements vscode.Disposable {
     const current = this.session;
     if (!current) {
       this.collaboratorsView.reset();
+      this.locksView.reset();
       return;
     }
     const remotes = current.presence.remoteCollaborators();
     const local = current.presence.localIdentity();
     const status = this.connectionStatus();
+    const protection = this.protection.state;
     this.statusBar.setState({
       collaboratorCount: status === "connected" ? 1 + remotes.length : 0,
+      protectionEnabled: protection.protectionEnabled,
+      lockCount: protection.locks.length,
       message:
         status === "connected"
           ? `Connected as ${local.name}${
@@ -626,6 +692,71 @@ export class SessionController implements vscode.Disposable {
       localColor: local.color,
       remotes
     });
+    this.locksView.setSnapshot(
+      protection,
+      current.sessionId,
+      (fileId) => this.lockPathLabel(fileId)
+    );
+  }
+
+  private attachProtection(provider: WebsocketProvider, ydoc: Y.Doc): void {
+    this.protection.attach(provider, ydoc);
+    this.protection.fileIdForEditor = (editor) =>
+      this.fileIdForDocument(editor.document);
+  }
+
+  private currentFileContext():
+    | {
+        fileId: string;
+        document: vscode.TextDocument;
+        selection: vscode.Selection;
+        ytext: Y.Text;
+      }
+    | undefined {
+    const current = this.session;
+    const editor = vscode.window.activeTextEditor;
+    if (!current || !editor) {
+      return undefined;
+    }
+    const fileId = this.fileIdForDocument(editor.document);
+    if (!fileId) {
+      return undefined;
+    }
+    const ytext =
+      current.mode === "file"
+        ? current.ydoc.getText(YTEXT_FIELD)
+        : getFileText(current.ydoc, fileId);
+    if (!ytext) {
+      return undefined;
+    }
+    return {
+      fileId,
+      document: editor.document,
+      selection: editor.selection,
+      ytext
+    };
+  }
+
+  private fileIdForDocument(document: vscode.TextDocument): string | undefined {
+    const current = this.session;
+    if (!current) {
+      return undefined;
+    }
+    if (current.mode === "file") {
+      return document.uri.toString() === current.documentUri.toString()
+        ? FILE_SESSION_LOCK_ID
+        : undefined;
+    }
+    const relative = current.project.relativePath(document.uri);
+    return relative ? findEntryByPath(current.ydoc, relative)?.id : undefined;
+  }
+
+  private lockPathLabel(fileId: string): string {
+    const current = this.session;
+    if (!current || fileId === FILE_SESSION_LOCK_ID) {
+      return current?.mode === "file" ? "shared file" : fileId;
+    }
+    return findEntryById(current.ydoc, fileId)?.path ?? fileId;
   }
 
   private connectionStatus(): ConnectionStatus {

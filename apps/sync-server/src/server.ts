@@ -15,6 +15,8 @@ export interface SyncServerOptions {
   host?: string;
   port?: number;
   store: DocumentStore;
+  lockLeaseMs?: number;
+  lockRenewMs?: number;
 }
 
 export interface SyncServer {
@@ -87,7 +89,10 @@ export async function startSyncServer(
 
     void (async () => {
       try {
-        const room = await getOrCreateRoom(rooms, loading, roomName, store);
+        const room = await getOrCreateRoom(rooms, loading, roomName, store, {
+          leaseMs: options.lockLeaseMs,
+          renewMs: options.lockRenewMs
+        });
         wss.handleUpgrade(request, socket, head, (ws) => {
           wss.emit("connection", ws, request, room);
         });
@@ -175,7 +180,8 @@ function getOrCreateRoom(
   rooms: Map<string, CollaborationRoom>,
   loading: Map<string, Promise<CollaborationRoom>>,
   name: string,
-  store: DocumentStore
+  store: DocumentStore,
+  lockOptions: { leaseMs?: number; renewMs?: number }
 ): Promise<CollaborationRoom> {
   const existing = rooms.get(name);
   if (existing) {
@@ -185,7 +191,7 @@ function getOrCreateRoom(
   if (inFlight) {
     return inFlight;
   }
-  const promise = CollaborationRoom.restore(name, store)
+  const promise = CollaborationRoom.restore(name, store, lockOptions)
     .then((room) => {
       rooms.set(name, room);
       loading.delete(name);

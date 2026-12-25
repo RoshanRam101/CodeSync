@@ -22,7 +22,7 @@ import {
 } from "@codesync/shared";
 import * as vscode from "vscode";
 import * as Y from "yjs";
-import { DocumentBinding } from "./documentBinding.js";
+import { DocumentBinding, type EditGuard } from "./documentBinding.js";
 import { PresenceController } from "./presence.js";
 
 export class ProjectWorkspace implements vscode.Disposable {
@@ -41,7 +41,8 @@ export class ProjectWorkspace implements vscode.Disposable {
     readonly ydoc: Y.Doc,
     private readonly presence: PresenceController,
     private readonly exclusions: readonly string[] = DEFAULT_EXCLUSIONS,
-    private readonly role: "host" | "joiner" = "joiner"
+    private readonly role: "host" | "joiner" = "joiner",
+    private readonly editGuard?: EditGuard
   ) {
     this.disposables.push(
       vscode.workspace.onDidCreateFiles((event) => {
@@ -352,7 +353,10 @@ export class ProjectWorkspace implements vscode.Disposable {
     });
     let binding = this.bindings.get(entry.id);
     if (!binding) {
-      binding = new DocumentBinding(document.uri, this.ydoc, ytext);
+      binding = new DocumentBinding(document.uri, this.ydoc, ytext, {
+        fileId: entry.id,
+        guard: this.editGuard
+      });
       this.bindings.set(entry.id, binding);
     }
     await binding.afterInitialSync({ role: this.role });

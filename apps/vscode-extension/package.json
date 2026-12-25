@@ -48,6 +48,34 @@
       {
         "command": "codesync.copyProjectSessionId",
         "title": "CodeSync: Copy Project Session ID"
+      },
+      {
+        "command": "codesync.enableProtectedEditing",
+        "title": "CodeSync: Enable Protected Editing"
+      },
+      {
+        "command": "codesync.disableProtectedEditing",
+        "title": "CodeSync: Disable Protected Editing"
+      },
+      {
+        "command": "codesync.lockCurrentFile",
+        "title": "CodeSync: Lock Current File"
+      },
+      {
+        "command": "codesync.lockSelectedLines",
+        "title": "CodeSync: Lock Selected Lines"
+      },
+      {
+        "command": "codesync.unlockMyFile",
+        "title": "CodeSync: Unlock My File"
+      },
+      {
+        "command": "codesync.unlockMySelection",
+        "title": "CodeSync: Unlock My Selection"
+      },
+      {
+        "command": "codesync.showActiveLocks",
+        "title": "CodeSync: Show Active Locks"
       }
     ],
     "viewsContainers": {
@@ -64,6 +92,10 @@
         {
           "id": "codesync.collaborators",
           "name": "Collaborators"
+        },
+        {
+          "id": "codesync.locks",
+          "name": "Locks"
         }
       ]
     },
@@ -71,6 +103,10 @@
       {
         "view": "codesync.collaborators",
         "contents": "Start or join a CodeSync session to see who is editing.\n[Start File Session](command:codesync.startSession)\n[Join File Session](command:codesync.joinSession)\n[Start Project Session](command:codesync.startProjectSession)\n[Join Project Session](command:codesync.joinProjectSession)"
+      },
+      {
+        "view": "codesync.locks",
+        "contents": "Protected editing is off by default. Enable it for the session, then lock a file or selected lines.\n[Enable Protected Editing](command:codesync.enableProtectedEditing)\n[Show Active Locks](command:codesync.showActiveLocks)"
       }
     ],
     "configuration": {

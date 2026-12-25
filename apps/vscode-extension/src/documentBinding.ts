@@ -1,14 +1,20 @@
 import {
   applyContentChangesToYText,
+  FILE_SESSION_LOCK_ID,
   isLocalOrigin,
   planInitialSync,
   planProjectHydration,
   yTextDeltaToReplaces,
+  type ContentChange,
   type InitialSyncPlan,
   type YTextDelta
 } from "@codesync/shared";
 import * as vscode from "vscode";
 import * as Y from "yjs";
+
+export interface EditGuard {
+  allowLocalEdit(fileId: string, changes: ContentChange[]): boolean;
+}
 
 /**
  * Two-way binding between a VS Code text document and a Y.Text.
@@ -27,12 +33,17 @@ export class DocumentBinding implements vscode.Disposable {
   private applyingRemote = false;
   private disposed = false;
   private synced = false;
+  readonly fileId: string;
+  private readonly guard: EditGuard | undefined;
 
   constructor(
     private readonly uri: vscode.Uri,
     private readonly ydoc: Y.Doc,
-    private readonly ytext: Y.Text
+    private readonly ytext: Y.Text,
+    options?: { fileId?: string; guard?: EditGuard }
   ) {
+    this.fileId = options?.fileId ?? FILE_SESSION_LOCK_ID;
+    this.guard = options?.guard;
     this.disposables.push(
       vscode.workspace.onDidChangeTextDocument((event) => {
         this.onEditorChange(event);
@@ -129,15 +140,17 @@ export class DocumentBinding implements vscode.Disposable {
       return;
     }
 
-    applyContentChangesToYText(
-      this.ytext,
-      this.ydoc,
-      event.contentChanges.map((change) => ({
-        rangeOffset: change.rangeOffset,
-        rangeLength: change.rangeLength,
-        text: change.text
-      }))
-    );
+    const changes = event.contentChanges.map((change) => ({
+      rangeOffset: change.rangeOffset,
+      rangeLength: change.rangeLength,
+      text: change.text
+    }));
+    if (this.guard && !this.guard.allowLocalEdit(this.fileId, changes)) {
+      void this.replaceDocument(event.document, this.ytext.toString());
+      return;
+    }
+
+    applyContentChangesToYText(this.ytext, this.ydoc, changes);
   }
 
   private onYjsChange = (event: Y.YTextEvent, transaction: Y.Transaction): void => {

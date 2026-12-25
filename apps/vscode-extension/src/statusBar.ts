@@ -13,6 +13,8 @@ export class StatusBarController implements vscode.Disposable {
   private sessionId: string | undefined;
   private message: string | undefined;
   private collaboratorCount = 0;
+  private protectionEnabled = false;
+  private lockCount = 0;
 
   constructor() {
     this.item = vscode.window.createStatusBarItem(
@@ -29,6 +31,8 @@ export class StatusBarController implements vscode.Disposable {
     sessionId?: string;
     message?: string;
     collaboratorCount?: number;
+    protectionEnabled?: boolean;
+    lockCount?: number;
   }): void {
     if (update.status) {
       this.status = update.status;
@@ -42,6 +46,12 @@ export class StatusBarController implements vscode.Disposable {
     if (update.collaboratorCount !== undefined) {
       this.collaboratorCount = update.collaboratorCount;
     }
+    if (update.protectionEnabled !== undefined) {
+      this.protectionEnabled = update.protectionEnabled;
+    }
+    if (update.lockCount !== undefined) {
+      this.lockCount = update.lockCount;
+    }
     this.render();
   }
 
@@ -50,6 +60,8 @@ export class StatusBarController implements vscode.Disposable {
     this.sessionId = undefined;
     this.message = message;
     this.collaboratorCount = 0;
+    this.protectionEnabled = false;
+    this.lockCount = 0;
     this.render();
   }
 
@@ -72,10 +84,20 @@ export class StatusBarController implements vscode.Disposable {
       case "connected": {
         const count =
           this.collaboratorCount > 0 ? ` · ${this.collaboratorCount}` : "";
-        this.item.text = `$(radio-tower) CodeSync${session}${count}`;
-        this.item.tooltip = this.message
-          ? this.message
-          : `Connected to session ${this.sessionId ?? ""}`;
+        const lock = this.protectionEnabled
+          ? this.lockCount > 0
+            ? ` $(lock) ${this.lockCount}`
+            : " $(lock)"
+          : "";
+        this.item.text = `$(radio-tower) CodeSync${session}${count}${lock}`;
+        this.item.tooltip = [
+          this.message
+            ? this.message
+            : `Connected to session ${this.sessionId ?? ""}`,
+          this.protectionEnabled
+            ? `Protected editing on${this.lockCount > 0 ? ` · ${this.lockCount} lock${this.lockCount === 1 ? "" : "s"}` : ""}`
+            : "Protected editing off"
+        ].join("\n");
         break;
       }
       case "error":

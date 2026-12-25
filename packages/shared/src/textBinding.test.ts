@@ -9,6 +9,7 @@ import {
 import {
   applyContentChangesToYText,
   isLocalOrigin,
+  syncYTextToString,
   yTextDeltaToReplaces
 } from "./textBinding.js";
 
@@ -182,5 +183,17 @@ describe("yTextDeltaToReplaces", () => {
     ]);
     expect(remoteReplaceCount).toBe(0);
     expect(ytext.toString()).toBe("local");
+  });
+});
+
+describe("syncYTextToString", () => {
+  it("applies a span instead of rewriting identical text", () => {
+    const ydoc = new Y.Doc();
+    const ytext = ydoc.getText("t");
+    ytext.insert(0, "hello world");
+    syncYTextToString(ytext, ydoc, "hello world");
+    expect(ytext.toString()).toBe("hello world");
+    syncYTextToString(ytext, ydoc, "hello there");
+    expect(ytext.toString()).toBe("hello there");
   });
 });

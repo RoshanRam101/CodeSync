@@ -1,14 +1,24 @@
 import {
   FILE_SESSION_LOCK_ID,
   SESSION_KIND_PROJECT,
+  applySyncPlanToDisk,
+  buildSyncPlan,
+  checkoutEntries,
+  collectLocalTextMap,
+  compareProjectTrees,
+  destinationIsEmpty,
   findEntryById,
   findEntryByPath,
+  formatProjectStats,
   generateSessionId,
   getFileText,
   isValidSessionId,
   normalizeSessionId,
+  projectStats,
+  projectWithinTransferLimits,
   roomNameForSession,
   sessionKind,
+  writeSnapshotToDisk,
   YTEXT_FIELD
 } from "@codesync/shared";
 import * as vscode from "vscode";
@@ -29,10 +39,16 @@ import { PresenceController } from "./presence.js";
 import {
   collectWorkspaceSeeds,
   formatSharePreview,
-  ProjectWorkspace,
-  workspaceHasUserFiles
+  ProjectWorkspace
 } from "./projectWorkspace.js";
 import { StatusBarController, type ConnectionStatus } from "./statusBar.js";
+import {
+  confirmTransfer,
+  pickEmptyDestination,
+  pickJoinMode,
+  reviewSyncFolder
+} from "./joinUi.js";
+import type { CodeSyncFileSystem } from "./virtualFs.js";
 
 interface BaseSession {
   sessionId: string;
@@ -56,7 +72,10 @@ interface ProjectSession extends BaseSession {
   mode: "project";
   documentUri?: undefined;
   binding?: undefined;
-  project: ProjectWorkspace;
+  project?: ProjectWorkspace;
+  backing: "disk" | "virtual";
+  virtualFolder?: vscode.Uri;
+  unsyncedPaths?: ReadonlySet<string>;
 }
 
 type ActiveSession = FileSession | ProjectSession;
@@ -65,6 +84,11 @@ export class SessionController implements vscode.Disposable {
   private session: ActiveSession | undefined;
   private readonly disposables: vscode.Disposable[] = [];
   private readonly protection: ProtectionController;
+  private fileSystem: CodeSyncFileSystem | undefined;
+
+  setFileSystem(fileSystem: CodeSyncFileSystem): void {
+    this.fileSystem = fileSystem;
+  }
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -204,7 +228,7 @@ export class SessionController implements vscode.Disposable {
     const seeds = await collectWorkspaceSeeds(root, exclusions);
     const preview = formatSharePreview(seeds);
     const proceed = await vscode.window.showWarningMessage(
-      `Share this workspace as a CodeSync project? Collaborators will receive the folder tree and text files below. Secrets, .git, node_modules, binaries, and files over 512 KB are excluded.\n\n${preview}`,
+      `Share this local folder as a CodeSync project? Your files stay here and will live-synchronize with collaborators. Secrets, .git, node_modules, binaries, and files over 512 KB are excluded.\n\n${preview}`,
       { modal: true },
       "Start project session"
     );
@@ -217,7 +241,8 @@ export class SessionController implements vscode.Disposable {
       sessionId,
       root,
       displayName,
-      seed: true
+      seed: true,
+      backing: "disk"
     });
     await this.announceSession(sessionId, "project");
   }
@@ -237,28 +262,76 @@ export class SessionController implements vscode.Disposable {
       return;
     }
 
-    const root = await this.pickProjectDestination();
-    if (!root) {
+    await this.connectProject({
+      sessionId,
+      displayName,
+      seed: false,
+      backing: "virtual"
+    });
+    const current = this.session;
+    if (!current || current.mode !== "project") {
       return;
     }
 
-    if (await workspaceHasUserFiles(root)) {
-      const proceed = await vscode.window.showWarningMessage(
-        "This folder already contains files. Matching shared paths will be replaced with the current project snapshot. Unrelated local files will not be deleted. Continue?",
-        { modal: true },
-        "Join and replace matching files"
+    const stats = projectStats(current.ydoc);
+    const mode = await pickJoinMode(sessionId, stats);
+    if (!mode) {
+      await this.leave("Join cancelled");
+      await vscode.window.showInformationMessage(
+        "Join cancelled. Local project files were not modified."
       );
-      if (proceed !== "Join and replace matching files") {
-        return;
-      }
+      return;
     }
 
-    await this.connectProject({
-      sessionId,
-      root,
-      displayName,
-      seed: false
-    });
+    if (mode === "virtual") {
+      await this.attachVirtualWorkspace(current);
+      return;
+    }
+    if (mode === "checkout") {
+      await this.attachLocalCheckout(current, stats);
+      return;
+    }
+    await this.attachExistingFolderSync(current, stats);
+  }
+
+  async exportProject(): Promise<void> {
+    const current = this.session;
+    if (!current || current.mode !== "project") {
+      await vscode.window.showInformationMessage(
+        "Start or join a CodeSync project session before exporting."
+      );
+      return;
+    }
+    const stats = projectStats(current.ydoc);
+    const limits = projectWithinTransferLimits(stats);
+    if (!limits.ok) {
+      await vscode.window.showErrorMessage(limits.reason ?? "Project is too large to export.");
+      return;
+    }
+    const dest = await pickEmptyDestination("Export shared project here");
+    if (!dest) {
+      return;
+    }
+    const empty = await destinationIsEmpty(dest.fsPath);
+    if (!empty.ok) {
+      await vscode.window.showErrorMessage(
+        empty.reason ?? "Choose an empty folder for the export."
+      );
+      return;
+    }
+    if (!(await confirmTransfer(`Export a snapshot to ${dest.fsPath}?`, stats))) {
+      return;
+    }
+    const result = await writeSnapshotToDisk(dest.fsPath, checkoutEntries(current.ydoc));
+    if (!result.ok) {
+      await vscode.window.showErrorMessage(
+        `Export failed. ${result.reason ?? ""} The destination was left empty.`
+      );
+      return;
+    }
+    await vscode.window.showInformationMessage(
+      `Exported ${formatProjectStats(stats)} to ${dest.fsPath}. This folder is not live-synchronized. Use Create Local Copy to collaborate from a checkout.`
+    );
   }
 
   async copySessionId(): Promise<void> {
@@ -308,6 +381,10 @@ export class SessionController implements vscode.Disposable {
     current.project?.dispose();
     current.binding?.dispose();
     this.protection.detach();
+    this.fileSystem?.unbind();
+    if (current.mode === "project") {
+      this.removeWorkspaceFolder(current.virtualFolder);
+    }
     current.provider.destroy();
     current.ydoc.destroy();
     this.collaboratorsView.reset();
@@ -397,31 +474,187 @@ export class SessionController implements vscode.Disposable {
     return sessionId ? normalizeSessionId(sessionId) : undefined;
   }
 
-  private async pickProjectDestination(): Promise<vscode.Uri | undefined> {
-    const current = vscode.workspace.workspaceFolders?.[0]?.uri;
-    if (current) {
-      const choice = await vscode.window.showInformationMessage(
-        `Join the shared project into ${current.fsPath}?`,
-        { modal: true },
-        "Use this folder",
-        "Choose another folder"
+  private async attachVirtualWorkspace(session: ProjectSession): Promise<void> {
+    const fs = this.fileSystem;
+    if (!fs) {
+      await this.leave("Virtual filesystem unavailable");
+      await vscode.window.showErrorMessage(
+        "CodeSync could not open a virtual workspace because the filesystem provider is missing."
       );
-      if (choice === "Use this folder") {
-        return current;
-      }
-      if (choice !== "Choose another folder") {
-        return undefined;
-      }
+      return;
     }
-
-    const picked = await vscode.window.showOpenDialog({
-      canSelectFiles: false,
-      canSelectFolders: true,
-      canSelectMany: false,
-      openLabel: "Join project here",
-      defaultUri: current
+    fs.bind({
+      sessionId: session.sessionId,
+      ydoc: session.ydoc,
+      fsAuthority: this.protection
     });
-    return picked?.[0];
+    const root = fs.rootUri(session.sessionId);
+    if (!root) {
+      await this.leave("Virtual root missing");
+      return;
+    }
+    this.addWorkspaceFolder(root, `CodeSync ${session.sessionId.slice(0, 14)}`);
+    session.backing = "virtual";
+    session.virtualFolder = root;
+    const project = new ProjectWorkspace(
+      root,
+      session.ydoc,
+      session.presence,
+      getExcludePatterns(),
+      "joiner",
+      this.protection,
+      this.protection,
+      "virtual"
+    );
+    session.project = project;
+    await project.materializeFromShared();
+    this.markConnected(session, session.serverUrl);
+    await vscode.window.showInformationMessage(
+      `Opened a virtual CodeSync workspace for ${session.sessionId}. Your other local folders were not modified.`
+    );
+  }
+
+  private async attachLocalCheckout(
+    session: ProjectSession,
+    stats: ReturnType<typeof projectStats>
+  ): Promise<void> {
+    const limits = projectWithinTransferLimits(stats);
+    if (!limits.ok) {
+      await vscode.window.showErrorMessage(limits.reason ?? "Project is too large.");
+      await this.leave("Checkout refused");
+      return;
+    }
+    const dest = await pickEmptyDestination("Create local copy here");
+    if (!dest) {
+      await this.leave("Checkout cancelled");
+      return;
+    }
+    const empty = await destinationIsEmpty(dest.fsPath);
+    if (!empty.ok) {
+      await vscode.window.showErrorMessage(
+        empty.reason ?? "Choose an empty folder for the local copy."
+      );
+      await this.leave("Checkout refused");
+      return;
+    }
+    if (
+      !(await confirmTransfer(
+        `Download ${formatProjectStats(stats)} into ${dest.fsPath} and live-sync that copy? Your other folders stay untouched.`,
+        stats
+      ))
+    ) {
+      await this.leave("Checkout cancelled");
+      return;
+    }
+    const result = await writeSnapshotToDisk(dest.fsPath, checkoutEntries(session.ydoc));
+    if (!result.ok) {
+      await vscode.window.showErrorMessage(
+        `Local copy failed. ${result.reason ?? ""} Partial files were removed.`
+      );
+      await this.leave("Checkout failed");
+      return;
+    }
+    this.addWorkspaceFolder(dest, `CodeSync copy`);
+    session.backing = "disk";
+    const project = new ProjectWorkspace(
+      dest,
+      session.ydoc,
+      session.presence,
+      getExcludePatterns(),
+      "joiner",
+      this.protection,
+      this.protection,
+      "disk"
+    );
+    session.project = project;
+    await project.materializeFromShared();
+    this.markConnected(session, session.serverUrl);
+    await vscode.window.showInformationMessage(
+      `Live-syncing ${dest.fsPath}. Collaborator edits will change this copy.`
+    );
+  }
+
+  private async attachExistingFolderSync(
+    session: ProjectSession,
+    stats: ReturnType<typeof projectStats>
+  ): Promise<void> {
+    const dest = await pickEmptyDestination("Compare this folder");
+    if (!dest) {
+      await this.leave("Sync cancelled");
+      return;
+    }
+    const local = await collectLocalTextMap(dest.fsPath, getExcludePatterns());
+    const snapshot = checkoutEntries(session.ydoc);
+    const diff = compareProjectTrees(
+      new Map(
+        snapshot
+          .filter((entry) => entry.kind === "file")
+          .map((entry) => [entry.path, entry.content ?? ""])
+      ),
+      local
+    );
+    const choices = await reviewSyncFolder(dest, diff, snapshot);
+    if (!choices) {
+      await this.leave("Sync cancelled");
+      await vscode.window.showInformationMessage(
+        "Existing-folder sync cancelled. Local files were not modified."
+      );
+      return;
+    }
+    const plan = buildSyncPlan(diff, snapshot, choices, true);
+    const result = await applySyncPlanToDisk(dest.fsPath, plan);
+    if (!result.ok) {
+      await vscode.window.showErrorMessage(
+        `Folder sync failed. ${result.reason ?? ""} Check ${dest.fsPath}.`
+      );
+      await this.leave("Sync failed");
+      return;
+    }
+    const unsynced = new Set(plan.skip);
+    session.backing = "disk";
+    session.unsyncedPaths = unsynced;
+    const project = new ProjectWorkspace(
+      dest,
+      session.ydoc,
+      session.presence,
+      getExcludePatterns(),
+      "joiner",
+      this.protection,
+      this.protection,
+      "disk",
+      unsynced
+    );
+    session.project = project;
+    await project.materializeFromShared();
+    this.markConnected(session, session.serverUrl);
+    const skipped =
+      unsynced.size > 0
+        ? ` ${unsynced.size} conflicting file(s) were kept local and are not synchronized.`
+        : "";
+    await vscode.window.showInformationMessage(
+      `Synchronized approved files in ${dest.fsPath}.${skipped}`
+    );
+  }
+
+  private addWorkspaceFolder(uri: vscode.Uri, name: string): void {
+    const folders = vscode.workspace.workspaceFolders ?? [];
+    const exists = folders.some((folder) => folder.uri.toString() === uri.toString());
+    if (exists) {
+      return;
+    }
+    vscode.workspace.updateWorkspaceFolders(folders.length, 0, { uri, name });
+  }
+
+  private removeWorkspaceFolder(uri: vscode.Uri | undefined): void {
+    if (!uri) {
+      return;
+    }
+    const folders = vscode.workspace.workspaceFolders ?? [];
+    const index = folders.findIndex((folder) => folder.uri.toString() === uri.toString());
+    if (index < 0) {
+      return;
+    }
+    vscode.workspace.updateWorkspaceFolders(index, 1);
   }
 
   private async announceSession(
@@ -511,9 +744,10 @@ export class SessionController implements vscode.Disposable {
 
   private async connectProject(options: {
     sessionId: string;
-    root: vscode.Uri;
+    root?: vscode.Uri;
     displayName: string;
     seed: boolean;
+    backing: "disk" | "virtual";
   }): Promise<void> {
     const serverUrl = getServerUrl();
     const roomName = roomNameForSession(options.sessionId);
@@ -535,15 +769,19 @@ export class SessionController implements vscode.Disposable {
       options.displayName,
       () => this.refreshPresenceUi()
     );
-    const project = new ProjectWorkspace(
-      options.root,
-      ydoc,
-      presence,
-      getExcludePatterns(),
-      options.seed ? "host" : "joiner",
-      this.protection,
-      this.protection
-    );
+    const project =
+      options.seed && options.root
+        ? new ProjectWorkspace(
+            options.root,
+            ydoc,
+            presence,
+            getExcludePatterns(),
+            "host",
+            this.protection,
+            this.protection,
+            options.backing
+          )
+        : undefined;
 
     const session: ProjectSession = {
       mode: "project",
@@ -554,6 +792,7 @@ export class SessionController implements vscode.Disposable {
       provider,
       presence,
       project,
+      backing: options.backing,
       syncedOnce: false,
       connection: "connecting"
     };
@@ -568,15 +807,15 @@ export class SessionController implements vscode.Disposable {
           "That ID is a single-file session. Use CodeSync: Join Collaboration Session with the file open."
         );
       }
-      if (options.seed) {
+      if (options.seed && project) {
         await project.seedFromDisk();
-      } else {
-        await project.materializeFromShared();
       }
       if (!this.session || this.session.provider !== provider) {
         return;
       }
-      this.markConnected(session, serverUrl);
+      if (options.seed) {
+        this.markConnected(session, serverUrl);
+      }
     } catch (error) {
       this.failConnect(session, options.sessionId, serverUrl, error);
     }
@@ -648,6 +887,7 @@ export class SessionController implements vscode.Disposable {
     session.project?.dispose();
     session.binding?.dispose();
     this.protection.detach();
+    this.fileSystem?.unbind();
     session.provider.destroy();
     session.ydoc.destroy();
     this.collaboratorsView.reset();
@@ -748,7 +988,7 @@ export class SessionController implements vscode.Disposable {
         ? FILE_SESSION_LOCK_ID
         : undefined;
     }
-    const relative = current.project.relativePath(document.uri);
+    const relative = current.project?.relativePath(document.uri);
     return relative ? findEntryByPath(current.ydoc, relative)?.id : undefined;
   }
 

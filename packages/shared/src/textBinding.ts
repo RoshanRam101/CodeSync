@@ -114,6 +114,43 @@ export function isLocalOrigin(origin: unknown): boolean {
   return origin === LOCAL_ORIGIN;
 }
 
+/**
+ * Apply `next` to `ytext` as a single prefix/suffix span instead of
+ * deleting the whole CRDT string. No-op when the contents already match.
+ */
+export function syncYTextToString(
+  ytext: Y.Text,
+  ydoc: Y.Doc,
+  next: string
+): void {
+  const before = ytext.toString();
+  if (before === next) {
+    return;
+  }
+  let start = 0;
+  const minLen = Math.min(before.length, next.length);
+  while (start < minLen && before[start] === next[start]) {
+    start += 1;
+  }
+  let oldEnd = before.length;
+  let newEnd = next.length;
+  while (
+    oldEnd > start &&
+    newEnd > start &&
+    before[oldEnd - 1] === next[newEnd - 1]
+  ) {
+    oldEnd -= 1;
+    newEnd -= 1;
+  }
+  applyContentChangesToYText(ytext, ydoc, [
+    {
+      rangeOffset: start,
+      rangeLength: oldEnd - start,
+      text: next.slice(start, newEnd)
+    }
+  ]);
+}
+
 function insertToString(insert: string | object | undefined): string {
   if (insert == null) {
     return "";

@@ -8,10 +8,12 @@ import {
   formatHydrationTrace,
   getFileText,
   importLocalTree,
+  isPathPrefix,
   isTextPath,
   looksBinary,
   matchExclude,
   missingFileTexts,
+  normalizeRelativePath,
   planProjectMaterialize,
   relativeFromAbsolute,
   renameEntry,
@@ -45,7 +47,9 @@ export class ProjectWorkspace implements vscode.Disposable {
     private readonly exclusions: readonly string[] = DEFAULT_EXCLUSIONS,
     private readonly role: "host" | "joiner" = "joiner",
     private readonly editGuard?: EditGuard,
-    private readonly fsAuthority?: FsAuthority
+    private readonly fsAuthority?: FsAuthority,
+    readonly backing: "disk" | "virtual" = "disk",
+    private readonly unsyncedPaths: ReadonlySet<string> = new Set()
   ) {
     this.disposables.push(
       vscode.workspace.onDidCreateFiles((event) => {
@@ -105,8 +109,28 @@ export class ProjectWorkspace implements vscode.Disposable {
         path: missing.join(",")
       });
     }
-    await this.hydrateAll("joiner-materialize");
+    if (this.backing === "virtual") {
+      await this.hydrateVirtual();
+    } else {
+      await this.hydrateAll("joiner-materialize");
+    }
     this.syncActiveEditor(vscode.window.activeTextEditor);
+  }
+
+  /** Bind editors to Yjs without writing the joiner's local disk. */
+  private async hydrateVirtual(): Promise<void> {
+    this.paused = true;
+    this.applyingRemote = true;
+    trace({ event: "hydrate-start:virtual" });
+    try {
+      this.remember(uniqueEntriesByPath(this.ydoc));
+      this.observeAllTexts();
+      await this.bindOpenDocuments();
+    } finally {
+      this.paused = false;
+      this.applyingRemote = false;
+      trace({ event: "hydrate-end:virtual" });
+    }
   }
 
   dispose(): void {
@@ -128,6 +152,19 @@ export class ProjectWorkspace implements vscode.Disposable {
   }
 
   relativePath(uri: vscode.Uri): string | null {
+    if (this.root.scheme === "codesync" || uri.scheme === "codesync") {
+      if (uri.scheme !== "codesync" || this.root.scheme !== "codesync") {
+        return null;
+      }
+      if (uri.authority !== this.root.authority) {
+        return null;
+      }
+      const trimmed = uri.path.replace(/^\/+/, "").replace(/\/+$/, "");
+      if (trimmed.length === 0) {
+        return null;
+      }
+      return normalizeRelativePath(trimmed);
+    }
     return relativeFromAbsolute(this.root.fsPath, uri.fsPath);
   }
 
@@ -169,6 +206,11 @@ export class ProjectWorkspace implements vscode.Disposable {
     if (this.disposed || this.paused) {
       return;
     }
+    if (this.backing === "virtual") {
+      this.remember(uniqueEntriesByPath(this.ydoc));
+      this.observeAllTexts();
+      return;
+    }
     this.applyingRemote = true;
     try {
       await this.applyActions(false);
@@ -179,7 +221,9 @@ export class ProjectWorkspace implements vscode.Disposable {
   }
 
   private async applyActions(initial: boolean): Promise<void> {
-    const next = uniqueEntriesByPath(this.ydoc);
+    const next = uniqueEntriesByPath(this.ydoc).filter(
+      (entry) => !this.isUnsynced(entry.path)
+    );
     const nextById = new Map(next.map((entry) => [entry.id, entry]));
     for (const [id, previous] of this.known) {
       if (nextById.has(id)) {
@@ -340,7 +384,13 @@ export class ProjectWorkspace implements vscode.Disposable {
       return;
     }
     const entry = findEntryByPath(this.ydoc, relative);
-    if (!entry || entry.kind !== "file" || entry.binary || entry.omitted) {
+    if (
+      !entry ||
+      entry.kind !== "file" ||
+      entry.binary ||
+      entry.omitted ||
+      this.isUnsynced(relative)
+    ) {
       return;
     }
     const ytext = getFileText(this.ydoc, entry.id);
@@ -391,7 +441,24 @@ export class ProjectWorkspace implements vscode.Disposable {
   }
 
   private ignoreLocalFs(): boolean {
-    return this.paused || this.applyingRemote || this.disposed;
+    return (
+      this.paused ||
+      this.applyingRemote ||
+      this.disposed ||
+      this.backing === "virtual"
+    );
+  }
+
+  private isUnsynced(relative: string): boolean {
+    if (this.unsyncedPaths.has(relative)) {
+      return true;
+    }
+    for (const held of this.unsyncedPaths) {
+      if (isPathPrefix(held, relative) || isPathPrefix(relative, held)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private onCreated(files: readonly vscode.Uri[]): void {
@@ -400,7 +467,7 @@ export class ProjectWorkspace implements vscode.Disposable {
     }
     for (const uri of files) {
       const relative = this.relativePath(uri);
-      if (!relative || matchExclude(relative, this.exclusions)) {
+      if (!relative || matchExclude(relative, this.exclusions) || this.isUnsynced(relative)) {
         continue;
       }
       void this.ingestUri(uri, relative);
@@ -463,7 +530,7 @@ export class ProjectWorkspace implements vscode.Disposable {
     }
     for (const uri of files) {
       const relative = this.relativePath(uri);
-      if (!relative) {
+      if (!relative || this.isUnsynced(relative)) {
         continue;
       }
       if (this.fsAuthority?.isProtectionEnabled()) {
@@ -494,7 +561,7 @@ export class ProjectWorkspace implements vscode.Disposable {
     for (const { oldUri, newUri } of files) {
       const from = this.relativePath(oldUri);
       const to = this.relativePath(newUri);
-      if (!from || !to) {
+      if (!from || !to || this.isUnsynced(from) || this.isUnsynced(to)) {
         continue;
       }
       if (matchExclude(to, this.exclusions)) {

@@ -293,6 +293,13 @@ While a device is offline, its local files cannot be updated remotely. CodeSync 
 - [x] Implement lock expiration and renewal
 - [x] Support optional protected and unrestricted editing modes
 
+### Phase 6.5 — Safe joining and virtual workspaces
+- [x] Default virtual join that does not write the joiner’s local disk
+- [x] Explicit local checkout into an empty folder
+- [x] Existing-folder sync with conflict preview (no silent overwrite)
+- [x] Export a snapshot without live synchronization
+- [x] Host continues editing the original local project
+
 ### Phase 7 — Reliability and Deployment
 - [ ] Implement authentication and workspace permissions
 - [ ] Add automated concurrency and reconnection tests
@@ -305,9 +312,9 @@ While a device is offline, its local files cannot be updated remotely. CodeSync 
 
 ## Project Status
 
-**Status: Milestone 5 complete (optional protected editing mode)**
+**Status: Milestone 5.5 complete (safe joining and virtual workspaces)**
 
-The repository now contains a durable local prototype with collaborator awareness, project sessions, and optional server-enforced locks:
+The repository now contains a durable local prototype with collaborator awareness, project sessions, optional server-enforced locks, and non-destructive project joining:
 
 - TypeScript monorepo with a VS Code extension, Yjs WebSocket server, and shared libraries
 - Real-time collaborative editing of one selected file **or** an entire workspace
@@ -319,9 +326,11 @@ The repository now contains a durable local prototype with collaborator awarenes
 - Offline Yjs edits that merge on reconnect while a session stays open
 - Shared file and folder create / rename / move / delete
 - Optional session-wide protected editing with whole-file and range locks
-- Automated protocol, persistence, awareness, project, and lock-enforcement tests
+- Default virtual join (`codesync://`) that never writes the joiner’s existing local files
+- Explicit local checkout, existing-folder conflict review, and snapshot export
+- Automated protocol, persistence, awareness, project, lock, and join-safety tests
 
-Not in Milestone 5: authentication, cloud hosting, browser IDE, Git, or version history.
+Not in Milestone 5.5: authentication, cloud hosting, browser IDE, Git, version history, or fully lazy Yjs sync (the room still transfers the whole document; virtual join only avoids **disk** writes).
 
 ---
 
@@ -574,10 +583,11 @@ Restarting only the Node server must not wipe sessions. Restarting the Postgres 
 | `CodeSync: Join Collaboration Session` | Join an existing **file** session with the current file |
 | `CodeSync: Leave Collaboration Session` | Disconnect this editor (file or project) |
 | `CodeSync: Copy Session ID` | Copy the active session ID |
-| `CodeSync: Start Project Collaboration` | Share the **opened workspace folder** |
-| `CodeSync: Join Project Collaboration` | Join a project session into a chosen local folder |
+| `CodeSync: Start Project Collaboration` | Share the **opened workspace folder** (host stays on those local files) |
+| `CodeSync: Join Project Collaboration` | Join a project session (virtual workspace by default) |
 | `CodeSync: Leave Project Collaboration` | Leave an active project session |
 | `CodeSync: Copy Project Session ID` | Copy the active **project** session ID |
+| `CodeSync: Export Shared Project` | Write a snapshot to an empty folder **without** live sync |
 | `CodeSync: Enable Protected Editing` | Turn on session-wide lock enforcement (off by default) |
 | `CodeSync: Disable Protected Editing` | Release every lock and return to unrestricted Yjs |
 | `CodeSync: Lock Current File` | Reserve the active shared file for this collaborator |
@@ -597,7 +607,7 @@ VS Code A (workspace)  --one Y.Doc-->  Sync Server  --BYTEA snapshot-->  Postgre
         |  entries: fileId → {path, kind}
         |  Y.Text("cs-file:<fileId>") per text file
         v
-VS Code B reconstructs relative paths into its own folder
+VS Code B joins virtually (`codesync://…`) or into an explicit local copy
 ```
 
 ### Single-file vs project sessions
@@ -623,7 +633,7 @@ A single document keeps restore atomic: PostgreSQL already stores `Y.encodeState
 
 Starting a project session scans the current workspace folder, shows a preview of text files that will be shared, and requires confirmation. Defaults exclude `node_modules`, `.git`, `.env` / `.env.*`, build outputs, `.DS_Store`, and similar. Extra patterns go in `codesync.exclude`. Binary files (NUL in the first 8 KB, or a non-text extension) and files over 512 KB are listed as omitted: they occupy a manifest row so the path is visible, but they are not CRDT-merged.
 
-Joining never silently overwrites a folder. If the destination already has files, CodeSync asks for confirmation. Matching shared paths are replaced with the current snapshot. **Unrelated local files are not deleted.**
+Joining **never writes the currently open folder** unless the joiner explicitly chooses a local mode. The default is a virtual workspace (`codesync://<session-id>/…`). Create Local Copy requires an empty destination. Sync Existing Folder shows a diff preview and will not publish keep-local files. Export writes a snapshot without attaching live sync.
 
 Late joiners receive the current Yjs state after the handshake. After sync completes, CodeSync hydrates **every** shared text file in one sequential pass: open tabs get a WorkspaceEdit, closed files are written to disk. Joiner disk events cannot replace non-empty Y.Text. Concurrent `applyEdit` calls are queued so one file’s contents cannot land in another. Stale fixture buffers are not published into Yjs. Absolute paths are never used as identity; only workspace-relative POSIX paths are stored, and `../` traversal is rejected.
 
@@ -667,8 +677,8 @@ Do **not** treat these steps as already passed. Confirm them yourself.
 1. `npm run db:up` then `npm run start:server`.
 2. `npm run dev:hosts` — Workspace A (Roshan) and Workspace B (Bob).
 3. In A: Command Palette → **CodeSync: Start Project Collaboration** → confirm the share preview. Copy the ID.
-4. In B: **CodeSync: Join Project Collaboration** → paste the ID → use the Bob folder → confirm the overwrite warning if files already exist.
-5. B should show A's `README.md`, `package.json`, and `src/` tree. `src/main.ts` should match Roshan, not the local “Waiting to join…” stub.
+4. In B: **CodeSync: Join Project Collaboration** → paste the ID → keep the default **Open Virtual Workspace**. Bob’s Calculator (or fixture) files on disk must not change.
+5. B should show a `codesync://` folder with A's `README.md`, `package.json`, and `src/` tree. Open the virtual `src/main.ts`; it should match Roshan. Bob’s original local `src/main.ts` must still be his own file.
 6. Roshan edits `src/main.ts`. Bob’s file updates without saving.
 7. Bob edits `src/utils.ts`. Roshan sees it.
 8. Both type in `src/main.ts` at once. The buffers converge.
@@ -806,12 +816,70 @@ Automated coverage for enable/disable, file and range acquire, overlap, unauthor
 
 ---
 
-## Known Limitations (Milestone 5)
+## Milestone 5.5 Architecture
+
+Joining a project session is no longer an implicit import into the folder that happens to be open.
+
+```text
+Host (Roshan)          Joiner (Bob)
+local ~/Website   -->  Y.Doc room  -->  virtual codesync://cs-…/   (default)
+                       PostgreSQL       or empty-folder checkout
+                                        or reviewed existing-folder sync
+                                        or snapshot export (no live sync)
+```
+
+**Invariant:** joining never modifies existing local project files unless the user picks a local mode and authorizes the writes.
+
+### Host vs joiner
+
+| Role | Filesystem |
+| --- | --- |
+| Host (Start Project Collaboration) | Stays in the opened folder. Eligible files are published. Local edits and authorized remote edits write that folder. |
+| Joiner, virtual (default) | A `codesync://<session-id>/` workspace folder. Backed only by the shared Y.Doc. The previously open disk folder is not used as storage. |
+| Joiner, local copy | Files are written only into a new **empty** folder, then that copy live-syncs. |
+| Joiner, existing folder | Compare, preview, per-conflict keep-local vs use-shared (backed up). Local-only files stay and are not published. |
+| Export | Snapshot to an empty folder. No `ProjectWorkspace` is attached. Live sync requires an explicit later checkout or start. |
+
+Canceling any join dialog disconnects and leaves local files unchanged.
+
+### Virtual filesystem
+
+URI: `codesync://<session-id>/src/main.ts` (scheme `codesync`, authority = session ID, POSIX path).
+
+The provider implements `stat`, `readDirectory`, `readFile`, `writeFile`, `createDirectory`, `delete`, `rename`, `watch`, and `onDidChangeFile`. Writes go into the existing Yjs file IDs (`upsertFile` / `syncYTextToString`), not a second store. Explorer rename/delete while protection is on still uses server `fs-op` (Milestone 5).
+
+The Yjs room still synchronizes the whole document on join. Virtual mode avoids **disk** materialization; it is not byte-range lazy loading of the CRDT. File contents are read from Y.Text when a virtual file is opened.
+
+### Transfer limits
+
+Checkout and export refuse projects with more than 2,000 text files or 32 MB of text and recommend the virtual workspace. Individual files remain capped at 512 KB. `.git`, `node_modules`, `.env`, binaries, symlinks, and `.codesync-backup` stay excluded.
+
+### Local testing (safe join GUI)
+
+Do **not** treat these steps as already passed. Confirm them yourself.
+
+1. `npm run db:up` then `npm run start:server`.
+2. `npm run dev:hosts` — Workspace A (Website/Roshan) and Workspace B (Calculator/Bob). Note Bob’s `src/main.ts`.
+3. A: **Start Project Collaboration**.
+4. B: **Join Project Collaboration** → paste the ID → **Open Virtual Workspace**.
+5. Bob’s original `src/main.ts` on disk must be unchanged. The virtual tree shows Roshan’s project.
+6. Bob edits the virtual `src/main.ts`. Roshan’s local Website file updates. Calculator is still unchanged.
+7. B: **Leave Project Collaboration**. Calculator is still unchanged.
+8. B rejoins virtually. Shared edits are present. Calculator is still unchanged.
+9. **Export Shared Project** to a new empty folder. Contents match the shared snapshot. Calculator is unchanged. Editing the export does not update Roshan.
+10. **Join** again → **Create Local Copy** into another empty folder. Edits there live-sync with Roshan. Calculator is unchanged.
+11. Protected editing: lock a virtual file; the other user cannot edit/rename/delete it.
+12. Cancel a join after entering the ID: no disk writes.
+13. Sync Existing Folder against a folder that already has files: keep-local leaves those bytes in place and does not publish them.
+
+---
+
+## Known Limitations (Milestone 5.5)
 
 - Binary files and files larger than 512 KB are not collaboratively merged. They may appear as omitted manifest entries.
 - Empty folders are synced when created during a live session. Git cannot store empty fixture directories, so they are not in `fixtures/`.
 - Symbolic links are skipped and never followed out of the workspace.
-- After **Leave Project Collaboration**, local filesystem edits are not three-way merged back into the shared tree. Rejoin applies the shared snapshot to matching paths.
+- After **Leave Project Collaboration**, local filesystem edits are not three-way merged back into the shared tree. A later **disk** rejoin only writes paths the user authorized. Virtual rejoin does not write local disk.
 - Simultaneous folder operations can leave empty parent directories in the manifest until someone deletes them.
 - Only the primary VS Code selection is published (multi-cursor extras are ignored).
 - Awareness is not durable. A server restart briefly shows no remote collaborators until clients reconnect.
@@ -821,7 +889,12 @@ Automated coverage for enable/disable, file and range acquire, overlap, unauthor
 - After a persist failure, other clients do not receive the update until a later successful save. The in-memory room may be ahead of PostgreSQL until that retry.
 - If PostgreSQL goes down after the server has already started, existing rooms keep serving in-memory state; new persists fail closed (no broadcast). New rooms cannot be restored.
 - If two clients seed an empty **file** room at the exact same instant with different local files, Yjs will merge both inserts (possible duplication). Join sequentially after the first seed for predictable results.
-- Shared text is written into the editor buffer; project materialize also writes files to disk. File-session save-to-disk is still a normal VS Code save.
+- Shared text is written into the editor buffer. Host and local-copy joiners also write disk. Virtual joiners do not. File-session save-to-disk is still a normal VS Code save.
+- Virtual workspaces are not ordinary folders. TypeScript language service, Git, the integrated terminal, debugging, and many extensions expect `file://` paths and will not work the same way. Use Create Local Copy when you need those tools.
+- The Yjs handshake still downloads the room snapshot into memory. Virtual join only skips writing that snapshot onto the joiner’s existing disk.
+- Checkout and export require an empty destination. Occupied folders must use Sync Existing Folder (with review) or a different path.
+- Keep-local conflict files are excluded from the session until the user later uses the shared version. They are not silently published.
+- Adding a `codesync://` folder uses a multi-root workspace. Leave removes that virtual folder and does not delete other roots.
 - The development server has no authentication. Do not expose it or PostgreSQL on a public network. Compose binds Postgres to localhost:5432 for local use only.
 - Protected editing is coordination among connected clients, not authenticated access control. Anyone in the session can enable or disable it.
 - Display names are not lock identities. Owner ids are per connection; reconnecting creates a new id and does not keep previous locks.

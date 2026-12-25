@@ -28,7 +28,8 @@ export const DEFAULT_EXCLUSIONS = [
   "*.vsix",
   ".DS_Store",
   ".vscode-test",
-  ".vscode-test-user-data"
+  ".vscode-test-user-data",
+  ".codesync-backup"
 ] as const;
 
 export const TEXT_EXTENSIONS = new Set([

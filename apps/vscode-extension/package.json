@@ -76,6 +76,20 @@
       {
         "command": "codesync.showActiveLocks",
         "title": "CodeSync: Show Active Locks"
+      },
+      {
+        "command": "codesync.exportProject",
+        "title": "CodeSync: Export Shared Project"
+      }
+    ],
+    "resourceLabelFormatters": [
+      {
+        "scheme": "codesync",
+        "formatting": {
+          "label": "CodeSync:${path}",
+          "separator": "/",
+          "workspaceFolder": "CodeSync"
+        }
       }
     ],
     "viewsContainers": {
@@ -102,7 +116,7 @@
     "viewsWelcome": [
       {
         "view": "codesync.collaborators",
-        "contents": "Start or join a CodeSync session to see who is editing.\n[Start File Session](command:codesync.startSession)\n[Join File Session](command:codesync.joinSession)\n[Start Project Session](command:codesync.startProjectSession)\n[Join Project Session](command:codesync.joinProjectSession)"
+        "contents": "Start or join a CodeSync session to see who is editing.\n[Start File Session](command:codesync.startSession)\n[Join File Session](command:codesync.joinSession)\n[Start Project Session](command:codesync.startProjectSession)\n[Join Project Session](command:codesync.joinProjectSession)\n[Export Shared Project](command:codesync.exportProject)"
       },
       {
         "view": "codesync.locks",

@@ -3,6 +3,7 @@ import { CollaboratorsView } from "./collaboratorsView.js";
 import { LocksView } from "./locksView.js";
 import { SessionController } from "./session.js";
 import { StatusBarController } from "./statusBar.js";
+import { CodeSyncFileSystem } from "./virtualFs.js";
 
 export function activate(context: vscode.ExtensionContext): void {
   const statusBar = new StatusBarController();
@@ -14,11 +15,18 @@ export function activate(context: vscode.ExtensionContext): void {
     collaboratorsView,
     locksView
   );
+  const virtualFs = new CodeSyncFileSystem();
+  sessions.setFileSystem(virtualFs);
 
   context.subscriptions.push(
     statusBar,
     collaboratorsView,
     locksView,
+    virtualFs,
+    vscode.workspace.registerFileSystemProvider("codesync", virtualFs, {
+      isCaseSensitive: true,
+      isReadonly: false
+    }),
     sessions,
     vscode.window.registerTreeDataProvider(
       "codesync.collaborators",
@@ -69,6 +77,9 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
     vscode.commands.registerCommand("codesync.showActiveLocks", () =>
       sessions.showActiveLocks()
+    ),
+    vscode.commands.registerCommand("codesync.exportProject", () =>
+      sessions.exportProject()
     )
   );
 }

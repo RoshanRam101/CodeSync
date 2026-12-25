@@ -109,11 +109,47 @@ export {
 export {
   applyContentChangesToYText,
   isLocalOrigin,
+  syncYTextToString,
   yTextDeltaToReplaces,
   type ContentChange,
   type TextReplace,
   type YTextDelta
 } from "./textBinding.js";
+
+export {
+  BACKUP_DIR_NAME,
+  CODESYNC_URI_SCHEME,
+  MAX_PROJECT_FILES,
+  MAX_PROJECT_TEXT_BYTES,
+  applySyncPlanToDisk,
+  backupLocalFiles,
+  buildSyncPlan,
+  checkoutEntries,
+  collectLocalTextMap,
+  compareProjectTrees,
+  destinationIsEmpty,
+  formatBytes,
+  formatProjectStats,
+  formatTreeDiff,
+  listVirtualChildren,
+  projectStats,
+  projectWithinTransferLimits,
+  relativeFromVirtualParts,
+  removeWrittenPaths,
+  safeJoinDestination,
+  sharedTextMap,
+  snapshotFromDoc,
+  virtualUriPath,
+  writeSnapshotToDisk,
+  type ConflictChoice,
+  type JoinMode,
+  type ProjectStats,
+  type SnapshotEntry,
+  type SyncPlan,
+  type TreeDiff,
+  type TreeDiffEntry,
+  type WriteSnapshotResult
+} from "./snapshot.js";
 
 export {
   DEFAULT_LOCK_LEASE_MS,

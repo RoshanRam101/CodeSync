@@ -1,0 +1,122 @@
+import { describe, expect, it } from "vitest";
+import * as Y from "yjs";
+import { importLocalTree, uniqueEntriesByPath } from "./project.js";
+import { listVirtualChildren } from "./snapshot.js";
+import {
+  VirtualProjectStore,
+  findVirtualFolderAuthority,
+  parseVirtualResume
+} from "./virtualStore.js";
+
+function websiteDoc(): Y.Doc {
+  const doc = new Y.Doc();
+  importLocalTree(doc, [
+    { path: "src", kind: "dir" },
+    { path: "src/main.ts", kind: "file", content: "website main" },
+    { path: "src/utils.ts", kind: "file", content: "utils" },
+    { path: "README.md", kind: "file", content: "# Website" }
+  ]);
+  return doc;
+}
+
+describe("virtual project store", () => {
+  it("serves the root as a directory while reconnecting, before Yjs bind", () => {
+    const store = new VirtualProjectStore();
+    expect(store.resolve("cs-abc123", "/").ok).toBe(false);
+    store.markPending("cs-abc123");
+    const resolved = store.resolve("cs-abc123", "/");
+    expect(resolved).toEqual({
+      ok: true,
+      relative: "",
+      ready: false,
+      sessionId: "cs-abc123"
+    });
+    expect(store.stat("")).toBe("pending-root");
+    expect(store.readDirectory("")).toBe("pending");
+    expect(store.readFile("src/main.ts")).toBe("pending");
+  });
+
+  it("rejects a URI whose authority is not the bound session", () => {
+    const store = new VirtualProjectStore();
+    store.bind("cs-abc123", websiteDoc());
+    expect(store.resolve("cs-other", "/src/main.ts").ok).toBe(false);
+    expect(store.resolve("cs-abc123", "/src/main.ts")).toMatchObject({
+      ok: true,
+      relative: "src/main.ts",
+      ready: true
+    });
+  });
+
+  it("lists the shared tree after bind", () => {
+    const store = new VirtualProjectStore();
+    const doc = websiteDoc();
+    store.markPending("cs-abc123");
+    store.bind("cs-abc123", doc);
+    expect(store.stat("")).toEqual({ kind: "dir", size: 0 });
+    const root = store.readDirectory("");
+    expect(root).not.toBe("pending");
+    expect(root).not.toBeNull();
+    const names = (root as { name: string }[]).map((item) => item.name).sort();
+    expect(names).toEqual(["README.md", "src"]);
+    const src = store.readDirectory("src") as { name: string }[];
+    expect(src.map((item) => item.name).sort()).toEqual(["main.ts", "utils.ts"]);
+    expect(store.readFile("src/main.ts")).toBe("website main");
+  });
+
+  it("does not treat an unbound provider as a local disk folder", () => {
+    const store = new VirtualProjectStore();
+    expect(store.stat("")).toBeNull();
+    expect(store.readDirectory("")).toBeNull();
+  });
+});
+
+describe("virtual resume metadata", () => {
+  it("accepts persisted non-secret join metadata", () => {
+    expect(
+      parseVirtualResume({
+        sessionId: "cs-deadbeef",
+        serverUrl: "ws://127.0.0.1:1234",
+        displayName: "Bob"
+      })
+    ).toEqual({
+      sessionId: "cs-deadbeef",
+      serverUrl: "ws://127.0.0.1:1234",
+      displayName: "Bob"
+    });
+  });
+
+  it("rejects malformed or secret-looking payloads", () => {
+    expect(parseVirtualResume(null)).toBeNull();
+    expect(
+      parseVirtualResume({
+        sessionId: "bad id",
+        serverUrl: "ws://127.0.0.1:1234",
+        displayName: "Bob"
+      })
+    ).toBeNull();
+    expect(
+      parseVirtualResume({
+        sessionId: "cs-deadbeef",
+        serverUrl: "http://example",
+        displayName: "Bob"
+      })
+    ).toBeNull();
+  });
+
+  it("finds the codesync folder among mixed workspace roots", () => {
+    expect(
+      findVirtualFolderAuthority([
+        { scheme: "file", authority: "", path: "/tmp/calculator" } as never,
+        { scheme: "codesync", authority: "cs-47b8e000" }
+      ])
+    ).toBe("cs-47b8e000");
+  });
+});
+
+describe("virtual tree listing matches a joined project", () => {
+  it("returns Roshan's files, not the joiner's disk names", () => {
+    const children = listVirtualChildren(uniqueEntriesByPath(websiteDoc()), "");
+    expect(children.map((item) => item.name)).toContain("src");
+    expect(children.map((item) => item.name)).not.toContain("Calculator");
+  });
+});

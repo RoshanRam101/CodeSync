@@ -6,6 +6,15 @@ import { StatusBarController } from "./statusBar.js";
 import { CodeSyncFileSystem } from "./virtualFs.js";
 
 export function activate(context: vscode.ExtensionContext): void {
+  const virtualFs = new CodeSyncFileSystem();
+  virtualFs.markPendingFromWorkspace();
+  context.subscriptions.push(
+    vscode.workspace.registerFileSystemProvider("codesync", virtualFs, {
+      isCaseSensitive: true,
+      isReadonly: false
+    })
+  );
+
   const statusBar = new StatusBarController();
   const collaboratorsView = new CollaboratorsView();
   const locksView = new LocksView();
@@ -15,18 +24,14 @@ export function activate(context: vscode.ExtensionContext): void {
     collaboratorsView,
     locksView
   );
-  const virtualFs = new CodeSyncFileSystem();
   sessions.setFileSystem(virtualFs);
+  void sessions.restoreVirtualIfNeeded();
 
   context.subscriptions.push(
     statusBar,
     collaboratorsView,
     locksView,
     virtualFs,
-    vscode.workspace.registerFileSystemProvider("codesync", virtualFs, {
-      isCaseSensitive: true,
-      isReadonly: false
-    }),
     sessions,
     vscode.window.registerTreeDataProvider(
       "codesync.collaborators",
@@ -85,5 +90,6 @@ export function activate(context: vscode.ExtensionContext): void {
 }
 
 export function deactivate(): void {
-  // SessionController is disposed through context.subscriptions.
+  // SessionController.dispose persists virtual resume and does not remove
+  // the codesync:// folder, so a multi-root reload can reconnect.
 }

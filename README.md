@@ -850,6 +850,8 @@ The provider implements `stat`, `readDirectory`, `readFile`, `writeFile`, `creat
 
 The Yjs room still synchronizes the whole document on join. Virtual mode avoids **disk** materialization; it is not byte-range lazy loading of the CRDT. File contents are read from Y.Text when a virtual file is opened.
 
+Adding `codesync://` to a single-folder window turns it into a multi-root workspace and **reloads the extension**. CodeSync persists non-secret join metadata (`sessionId`, `serverUrl`, `displayName`) in extension `globalState`, registers the filesystem provider on `onFileSystem:codesync` before other activation work, and reconnects the Y.Doc after reload. While reconnecting, the virtual root stats as an empty directory instead of failing with “No CodeSync virtual workspace is connected.” Leave clears that metadata and removes the virtual folder. Extension shutdown does **not** remove the folder, so reload can restore it.
+
 ### Transfer limits
 
 Checkout and export refuse projects with more than 2,000 text files or 32 MB of text and recommend the virtual workspace. Individual files remain capped at 512 KB. `.git`, `node_modules`, `.env`, binaries, symlinks, and `.codesync-backup` stay excluded.
@@ -862,7 +864,7 @@ Do **not** treat these steps as already passed. Confirm them yourself.
 2. `npm run dev:hosts` — Workspace A (Website/Roshan) and Workspace B (Calculator/Bob). Note Bob’s `src/main.ts`.
 3. A: **Start Project Collaboration**.
 4. B: **Join Project Collaboration** → paste the ID → **Open Virtual Workspace**.
-5. Bob’s original `src/main.ts` on disk must be unchanged. The virtual tree shows Roshan’s project.
+5. VS Code may briefly show an untitled multi-root workspace. After it settles, the `CodeSync cs-…` folder must list Roshan’s `src/main.ts`, `src/utils.ts`, and other shared files — not an empty tree. Bob’s original `src/main.ts` on disk must be unchanged.
 6. Bob edits the virtual `src/main.ts`. Roshan’s local Website file updates. Calculator is still unchanged.
 7. B: **Leave Project Collaboration**. Calculator is still unchanged.
 8. B rejoins virtually. Shared edits are present. Calculator is still unchanged.

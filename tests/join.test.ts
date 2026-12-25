@@ -3,6 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  VIRTUAL_RESUME_KEY,
+  VirtualProjectStore,
   applySyncPlanToDisk,
   buildSyncPlan,
   checkoutEntries,
@@ -12,9 +14,12 @@ import {
   findEntryByPath,
   getFileText,
   importLocalTree,
+  listVirtualChildren,
+  parseVirtualResume,
   projectStats,
   renameEntry,
   sharedTextMap,
+  uniqueEntriesByPath,
   writeSnapshotToDisk
 } from "@codesync/shared";
 import {
@@ -263,5 +268,71 @@ describe("safe project joining", () => {
     expect(await fs.readFile(path.join(calculator, "main.ts"), "utf8")).toBe(
       "calculator"
     );
+  });
+
+  it("keeps the virtual root resolvable across a simulated extension reload", async () => {
+    const server = await start();
+    const calculator = await tempDir();
+    await fs.mkdir(path.join(calculator, "src"), { recursive: true });
+    await fs.writeFile(
+      path.join(calculator, "src/main.ts"),
+      'export function main() {\n    return "Calculator project - Bob";\n}\n'
+    );
+    const room = roomName("reload");
+    const { alice, bob } = await seedWebsite(server, room);
+    const store = new VirtualProjectStore();
+    store.bind(room, bob.ydoc);
+    expect(store.readDirectory("")).not.toBe("pending");
+    const before = store.readDirectory("") as { name: string }[];
+    expect(before.map((item) => item.name).sort()).toEqual(["README.md", "src"]);
+    expect(store.readFile("src/main.ts")).toBe("website main");
+
+    const resume = {
+      sessionId: room,
+      serverUrl: server.url.replace(/^http/, "ws"),
+      displayName: "Bob"
+    };
+    expect(parseVirtualResume(resume)?.sessionId).toBe(room);
+
+    store.unbind();
+    store.markPending(room);
+    expect(store.stat("")).toBe("pending-root");
+    expect(store.readDirectory("")).toBe("pending");
+
+    bob.destroy();
+    const bobIndex = clients.indexOf(bob);
+    if (bobIndex >= 0) {
+      clients.splice(bobIndex, 1);
+    }
+    const reconnected = track(connectClient(server.url, room));
+    await waitForSync(reconnected.provider);
+    await waitFor(() => Boolean(findEntryByPath(reconnected.ydoc, "src/main.ts")));
+    store.bind(room, reconnected.ydoc);
+    const after = store.readDirectory("") as { name: string }[];
+    expect(after.map((item) => item.name).sort()).toEqual(["README.md", "src"]);
+    expect(store.readFile("src/main.ts")).toBe("website main");
+    expect(store.readFile("src/utils.ts")).toBeNull();
+    expect(
+      listVirtualChildren(uniqueEntriesByPath(reconnected.ydoc), "src").map(
+        (item) => item.name
+      )
+    ).toEqual(["main.ts"]);
+
+    getFileText(
+      reconnected.ydoc,
+      findEntryByPath(reconnected.ydoc, "src/main.ts")!.id
+    )?.insert(0, "virtual-");
+    await waitFor(() =>
+      getFileText(
+        alice.ydoc,
+        findEntryByPath(alice.ydoc, "src/main.ts")!.id
+      )
+        ?.toString()
+        ?.startsWith("virtual-")
+    );
+    expect(await fs.readFile(path.join(calculator, "src/main.ts"), "utf8")).toContain(
+      "Calculator project - Bob"
+    );
+    expect(VIRTUAL_RESUME_KEY).toBe("codesync.virtualResume");
   });
 });

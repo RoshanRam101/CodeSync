@@ -152,6 +152,17 @@ export {
 } from "./snapshot.js";
 
 export {
+  VIRTUAL_RESUME_KEY,
+  VirtualProjectStore,
+  authoritiesMatch,
+  decodeVirtualAuthority,
+  findVirtualFolderAuthority,
+  parseVirtualResume,
+  type VirtualResumeState,
+  type VirtualResolve
+} from "./virtualStore.js";
+
+export {
   DEFAULT_LOCK_LEASE_MS,
   DEFAULT_LOCK_RENEW_MS,
   FILE_SESSION_LOCK_ID,

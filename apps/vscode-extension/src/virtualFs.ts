@@ -1,18 +1,21 @@
 import {
   CODESYNC_URI_SCHEME,
   MAX_FILE_BYTES,
+  VIRTUAL_RESUME_KEY,
+  VirtualProjectStore,
   deleteEntry,
+  decodeVirtualAuthority,
   ensureFileText,
   findEntryByPath,
+  findVirtualFolderAuthority,
   getFileText,
-  listVirtualChildren,
-  relativeFromVirtualParts,
   renameEntry,
   syncYTextToString,
   uniqueEntriesByPath,
   upsertDir,
   upsertFile,
-  type FsAuthority
+  type FsAuthority,
+  type VirtualResumeState
 } from "@codesync/shared";
 import * as vscode from "vscode";
 import type * as Y from "yjs";
@@ -27,10 +30,16 @@ export interface VirtualFsSession {
  * Yjs-backed virtual filesystem. The joiner's local disk is never used
  * as storage. VS Code talks to this provider; the provider talks to the
  * shared project document.
+ *
+ * Adding a codesync:// folder converts a single-folder window into a
+ * multi-root workspace and reloads the extension. Until Yjs rebinds,
+ * the root still stats as an empty directory so Explorer does not fail
+ * with "No CodeSync virtual workspace is connected."
  */
 export class CodeSyncFileSystem implements vscode.FileSystemProvider, vscode.Disposable {
   private readonly emitter = new vscode.EventEmitter<vscode.FileChangeEvent[]>();
   readonly onDidChangeFile = this.emitter.event;
+  readonly store = new VirtualProjectStore();
   private session: VirtualFsSession | undefined;
   private applying = false;
   private disposed = false;
@@ -41,22 +50,46 @@ export class CodeSyncFileSystem implements vscode.FileSystemProvider, vscode.Dis
   >();
 
   get sessionId(): string | undefined {
-    return this.session?.sessionId;
+    return this.store.boundSessionId ?? this.store.expectedSessionId;
+  }
+
+  markPending(sessionId: string): void {
+    this.store.markPending(sessionId);
+  }
+
+  markPendingFromWorkspace(): string | undefined {
+    const folders = (vscode.workspace.workspaceFolders ?? []).map((folder) => ({
+      scheme: folder.uri.scheme,
+      authority: folder.uri.authority
+    }));
+    const sessionId = findVirtualFolderAuthority(folders);
+    if (sessionId) {
+      this.store.markPending(sessionId);
+    }
+    return sessionId;
   }
 
   bind(session: VirtualFsSession): void {
-    this.unbind();
+    this.unobserve();
     this.session = session;
+    this.store.bind(session.sessionId, session.ydoc);
     this.observeEntries();
     this.observeAllTexts();
+    this.notifyTree();
   }
 
   unbind(): void {
     this.unobserve();
     this.session = undefined;
+    this.store.unbind();
   }
 
-  rootUri(sessionId = this.session?.sessionId): vscode.Uri | undefined {
+  clear(): void {
+    this.unbind();
+    this.store.clear();
+  }
+
+  rootUri(sessionId = this.sessionId): vscode.Uri | undefined {
     if (!sessionId) {
       return undefined;
     }
@@ -67,7 +100,7 @@ export class CodeSyncFileSystem implements vscode.FileSystemProvider, vscode.Dis
     });
   }
 
-  uriFor(relativePath: string, sessionId = this.session?.sessionId): vscode.Uri | undefined {
+  uriFor(relativePath: string, sessionId = this.sessionId): vscode.Uri | undefined {
     const root = this.rootUri(sessionId);
     if (!root) {
       return undefined;
@@ -91,58 +124,53 @@ export class CodeSyncFileSystem implements vscode.FileSystemProvider, vscode.Dis
 
   stat(uri: vscode.Uri): vscode.FileStat {
     const relative = this.requirePath(uri);
-    if (relative === "") {
+    const result = this.store.stat(relative);
+    if (result === "pending-root" || (result && result.kind === "dir")) {
       return directoryStat();
     }
-    const entry = findEntryByPath(this.requireDoc(), relative);
-    if (!entry) {
-      throw vscode.FileSystemError.FileNotFound(uri);
+    if (result && result.kind === "file") {
+      return {
+        type: vscode.FileType.File,
+        ctime: 0,
+        mtime: 0,
+        size: result.size
+      };
     }
-    if (entry.kind === "dir") {
-      return directoryStat();
+    if (!this.store.ready && this.store.expectedSessionId) {
+      throw vscode.FileSystemError.Unavailable(
+        "CodeSync is reconnecting the virtual workspace…"
+      );
     }
-    const text = getFileText(this.requireDoc(), entry.id)?.toString() ?? "";
-    return {
-      type: vscode.FileType.File,
-      ctime: 0,
-      mtime: 0,
-      size: Buffer.byteLength(text, "utf8")
-    };
+    throw vscode.FileSystemError.FileNotFound(uri);
   }
 
   readDirectory(uri: vscode.Uri): [string, vscode.FileType][] {
     const relative = this.requirePath(uri);
-    if (relative !== "") {
-      const entry = findEntryByPath(this.requireDoc(), relative);
-      if (!entry || entry.kind !== "dir") {
-        throw vscode.FileSystemError.FileNotFound(uri);
-      }
+    const result = this.store.readDirectory(relative);
+    if (result === "pending") {
+      return [];
     }
-    return listVirtualChildren(uniqueEntriesByPath(this.requireDoc()), relative).map(
-      (child) => [
-        child.name,
-        child.kind === "dir" ? vscode.FileType.Directory : vscode.FileType.File
-      ]
-    );
+    if (!result) {
+      throw vscode.FileSystemError.FileNotFound(uri);
+    }
+    return result.map((child) => [
+      child.name,
+      child.kind === "dir" ? vscode.FileType.Directory : vscode.FileType.File
+    ]);
   }
 
   readFile(uri: vscode.Uri): Uint8Array {
     const relative = this.requirePath(uri);
-    if (relative === "") {
-      throw vscode.FileSystemError.FileIsADirectory(uri);
+    const result = this.store.readFile(relative);
+    if (result === "pending") {
+      throw vscode.FileSystemError.Unavailable(
+        "CodeSync is reconnecting the virtual workspace…"
+      );
     }
-    const entry = findEntryByPath(this.requireDoc(), relative);
-    if (!entry) {
+    if (result === null) {
       throw vscode.FileSystemError.FileNotFound(uri);
     }
-    if (entry.kind === "dir") {
-      throw vscode.FileSystemError.FileIsADirectory(uri);
-    }
-    if (entry.binary || entry.omitted) {
-      return new Uint8Array();
-    }
-    const text = getFileText(this.requireDoc(), entry.id)?.toString() ?? "";
-    return new TextEncoder().encode(text);
+    return new TextEncoder().encode(result);
   }
 
   async writeFile(
@@ -151,6 +179,7 @@ export class CodeSyncFileSystem implements vscode.FileSystemProvider, vscode.Dis
     options: { create: boolean; overwrite: boolean }
   ): Promise<void> {
     const relative = this.requirePath(uri);
+    this.requireReady();
     if (relative === "") {
       throw vscode.FileSystemError.FileIsADirectory(uri);
     }
@@ -188,6 +217,7 @@ export class CodeSyncFileSystem implements vscode.FileSystemProvider, vscode.Dis
 
   createDirectory(uri: vscode.Uri): void {
     const relative = this.requirePath(uri);
+    this.requireReady();
     if (relative === "") {
       return;
     }
@@ -204,6 +234,7 @@ export class CodeSyncFileSystem implements vscode.FileSystemProvider, vscode.Dis
 
   async delete(uri: vscode.Uri): Promise<void> {
     const relative = this.requirePath(uri);
+    this.requireReady();
     if (relative === "") {
       throw vscode.FileSystemError.NoPermissions(uri);
     }
@@ -233,6 +264,7 @@ export class CodeSyncFileSystem implements vscode.FileSystemProvider, vscode.Dis
   ): Promise<void> {
     const from = this.requirePath(oldUri);
     const to = this.requirePath(newUri);
+    this.requireReady();
     if (!from || !to) {
       throw vscode.FileSystemError.FileNotFound();
     }
@@ -273,29 +305,52 @@ export class CodeSyncFileSystem implements vscode.FileSystemProvider, vscode.Dis
   }
 
   private requireDoc(): Y.Doc {
-    if (!this.session) {
+    const ydoc = this.session?.ydoc;
+    if (!ydoc) {
       throw vscode.FileSystemError.Unavailable(
-        "No CodeSync virtual workspace is connected."
+        this.store.expectedSessionId
+          ? "CodeSync is reconnecting the virtual workspace…"
+          : "No CodeSync virtual workspace is connected."
       );
     }
-    return this.session.ydoc;
+    return ydoc;
+  }
+
+  private requireReady(): void {
+    if (!this.store.ready) {
+      throw vscode.FileSystemError.Unavailable(
+        "CodeSync is reconnecting the virtual workspace…"
+      );
+    }
   }
 
   private requirePath(uri: vscode.Uri): string {
     if (uri.scheme !== CODESYNC_URI_SCHEME) {
       throw vscode.FileSystemError.Unavailable(uri);
     }
-    const sessionId = this.session?.sessionId;
-    if (!sessionId) {
-      throw vscode.FileSystemError.Unavailable(
-        "No CodeSync virtual workspace is connected."
-      );
-    }
-    const relative = relativeFromVirtualParts(sessionId, uri.authority, uri.path);
-    if (relative === null) {
+    const resolved = this.store.resolve(uri.authority, uri.path);
+    if (!resolved.ok) {
+      if (resolved.reason === "unbound") {
+        throw vscode.FileSystemError.Unavailable(
+          "No CodeSync virtual workspace is connected."
+        );
+      }
       throw vscode.FileSystemError.FileNotFound(uri);
     }
-    return relative;
+    return resolved.relative;
+  }
+
+  private notifyTree(): void {
+    const root = this.rootUri();
+    if (root) {
+      this.emitter.fire([{ type: vscode.FileChangeType.Changed, uri: root }]);
+    }
+    for (const path of this.store.treePaths()) {
+      const uri = this.uriFor(path);
+      if (uri) {
+        this.emitter.fire([{ type: vscode.FileChangeType.Created, uri }]);
+      }
+    }
   }
 
   private observeEntries(): void {
@@ -303,14 +358,14 @@ export class CodeSyncFileSystem implements vscode.FileSystemProvider, vscode.Dis
     if (!ydoc) {
       return;
     }
-    let previous = pathsOf(ydoc);
+    let previous = new Set(this.store.treePaths());
     this.entryObserver = () => {
       if (this.applying) {
-        previous = pathsOf(ydoc);
+        previous = new Set(this.store.treePaths());
         this.observeAllTexts();
         return;
       }
-      const next = pathsOf(ydoc);
+      const next = new Set(this.store.treePaths());
       const events: vscode.FileChangeEvent[] = [];
       for (const path of previous) {
         if (!next.has(path)) {
@@ -362,11 +417,8 @@ export class CodeSyncFileSystem implements vscode.FileSystemProvider, vscode.Dis
           return;
         }
         const current = uniqueEntriesByPath(ydoc).find((item) => item.id === fileId);
-        if (!current) {
-          return;
-        }
-        const uri = this.uriFor(current.path);
-        if (!uri) {
+        const uri = this.uriFor(current?.path ?? "");
+        if (!uri || !current) {
           return;
         }
         const open = vscode.workspace.textDocuments.some(
@@ -406,6 +458,5 @@ function directoryStat(): vscode.FileStat {
   };
 }
 
-function pathsOf(ydoc: Y.Doc): Set<string> {
-  return new Set(uniqueEntriesByPath(ydoc).map((entry) => entry.path));
-}
+export { VIRTUAL_RESUME_KEY, decodeVirtualAuthority };
+export type { VirtualResumeState };

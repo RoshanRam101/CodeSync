@@ -1,3 +1,4 @@
+import { redactSecrets } from "@codesync/shared";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,11 +12,40 @@ export class PostgresDocumentStore implements DocumentStore {
 
   private constructor(private readonly pool: pg.Pool) {}
 
-  static async connect(databaseUrl: string): Promise<PostgresDocumentStore> {
+  static async connect(
+    databaseUrl: string,
+    options?: { retries?: number; retryDelayMs?: number }
+  ): Promise<PostgresDocumentStore> {
     if (!databaseUrl.trim()) {
       throw new Error("DATABASE_URL is required");
     }
 
+    const retries = options?.retries ?? 0;
+    const retryDelayMs = options?.retryDelayMs ?? 500;
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= retries; attempt += 1) {
+      try {
+        return await PostgresDocumentStore.connectOnce(databaseUrl);
+      } catch (error) {
+        lastError = error;
+        if (attempt === retries) {
+          break;
+        }
+        console.warn(
+          `[codesync] PostgreSQL connect attempt ${attempt + 1} failed; retrying`
+        );
+        await sleep(retryDelayMs);
+      }
+    }
+
+    throw new Error(
+      `PostgreSQL is unavailable. Check DATABASE_URL, network access, TLS (sslmode), and that the database is running. ${errorMessage(lastError)}`
+    );
+  }
+
+  private static async connectOnce(
+    databaseUrl: string
+  ): Promise<PostgresDocumentStore> {
     const pool = new Pool({
       connectionString: databaseUrl,
       max: 10,
@@ -27,9 +57,7 @@ export class PostgresDocumentStore implements DocumentStore {
       await runMigrations(pool);
     } catch (error) {
       await pool.end().catch(() => undefined);
-      throw new Error(
-        `PostgreSQL is unavailable. Start it with \`docker compose up -d\` and set DATABASE_URL. ${errorMessage(error)}`
-      );
+      throw error;
     }
 
     console.log("[codesync] connected to PostgreSQL");
@@ -91,5 +119,9 @@ async function runMigrations(pool: pg.Pool): Promise<void> {
 }
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return redactSecrets(error instanceof Error ? error.message : String(error));
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }

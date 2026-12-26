@@ -1,12 +1,22 @@
-import { DEFAULT_EXCLUSIONS, DEFAULT_WS_URL } from "@codesync/shared";
+import {
+  DEFAULT_EXCLUSIONS,
+  DEFAULT_WS_URL,
+  normalizeSyncServerUrl
+} from "@codesync/shared";
 import * as vscode from "vscode";
 
 export function getServerUrl(): string {
   const value = vscode.workspace
     .getConfiguration("codesync")
     .get<string>("serverUrl");
-  const url = (value && value.trim()) || DEFAULT_WS_URL;
-  return url.replace(/\/+$/, "");
+  const raw = (value && value.trim()) || DEFAULT_WS_URL;
+  const normalized = normalizeSyncServerUrl(raw);
+  if (!normalized.ok) {
+    throw new Error(
+      `Invalid codesync.serverUrl (${raw}). ${normalized.reason} Use ws://127.0.0.1:1234 for local development or wss://host for a TLS-terminated server.`
+    );
+  }
+  return normalized.url;
 }
 
 export function getExcludePatterns(): string[] {

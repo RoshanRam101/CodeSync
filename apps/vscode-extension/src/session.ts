@@ -954,7 +954,15 @@ export class SessionController implements vscode.Disposable {
     displayName: string;
     seedIfEmpty: boolean;
   }): Promise<void> {
-    const serverUrl = getServerUrl();
+    let serverUrl: string;
+    try {
+      serverUrl = getServerUrl();
+    } catch (error) {
+      await vscode.window.showErrorMessage(
+        error instanceof Error ? error.message : String(error)
+      );
+      return;
+    }
     const roomName = roomNameForSession(options.sessionId);
     const ydoc = new Y.Doc();
     const ytext = ydoc.getText(YTEXT_FIELD);
@@ -1024,7 +1032,15 @@ export class SessionController implements vscode.Disposable {
     backing: "disk" | "virtual";
     serverUrl?: string;
   }): Promise<void> {
-    const serverUrl = options.serverUrl ?? getServerUrl();
+    let serverUrl: string;
+    try {
+      serverUrl = options.serverUrl ?? getServerUrl();
+    } catch (error) {
+      await vscode.window.showErrorMessage(
+        error instanceof Error ? error.message : String(error)
+      );
+      return;
+    }
     const roomName = roomNameForSession(options.sessionId);
     const ydoc = new Y.Doc();
 

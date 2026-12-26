@@ -130,7 +130,7 @@
         "codesync.serverUrl": {
           "type": "string",
           "default": "ws://127.0.0.1:1234",
-          "description": "WebSocket URL of the CodeSync synchronization server."
+          "description": "WebSocket URL of the CodeSync synchronization server. Use ws://127.0.0.1:1234 for local development. For a hosted server behind TLS, set wss://your-host (https:// is accepted and treated as wss://)."
         },
         "codesync.displayName": {
           "type": "string",

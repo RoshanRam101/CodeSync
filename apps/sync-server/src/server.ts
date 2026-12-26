@@ -1,8 +1,11 @@
 import {
+  advertisedListenUrl,
   DEFAULT_HOST,
   DEFAULT_PORT,
   isValidSessionId,
-  normalizeSessionId
+  normalizeSessionId,
+  redactSecrets,
+  type NodeEnvironment
 } from "@codesync/shared";
 import http from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
@@ -15,6 +18,8 @@ export interface SyncServerOptions {
   host?: string;
   port?: number;
   store: DocumentStore;
+  publicWsUrl?: string;
+  environment?: NodeEnvironment;
   lockLeaseMs?: number;
   lockRenewMs?: number;
 }
@@ -45,31 +50,11 @@ export async function startSyncServer(
   const loading = new Map<string, Promise<CollaborationRoom>>();
   const pingTimers = new Map<WebSocket, NodeJS.Timeout>();
 
+  const environment = options.environment ?? "development";
   const httpServer = http.createServer((req, res) => {
-    if (req.url === "/health") {
-      void (async () => {
-        try {
-          await store.ping();
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(
-            JSON.stringify({
-              ok: true,
-              persistence: store.kind,
-              database: "connected",
-              rooms: [...rooms.values()].map((room) => room.stats())
-            })
-          );
-        } catch {
-          res.writeHead(503, { "Content-Type": "application/json" });
-          res.end(
-            JSON.stringify({
-              ok: false,
-              persistence: store.kind,
-              database: "unavailable"
-            })
-          );
-        }
-      })();
+    const path = req.url?.split("?")[0] ?? "";
+    if (path === "/health" || path === "/ready") {
+      void writeProbe(res, store, environment, path === "/ready");
       return;
     }
 
@@ -97,7 +82,11 @@ export async function startSyncServer(
           wss.emit("connection", ws, request, room);
         });
       } catch (error) {
-        console.error(`[codesync] failed to restore room ${roomName}`, error);
+        console.error(
+          `[codesync] failed to restore room ${roomName}: ${redactSecrets(
+            error instanceof Error ? error.message : "unknown error"
+          )}`
+        );
         try {
           socket.write(
             "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"
@@ -150,10 +139,11 @@ export async function startSyncServer(
     throw new Error("Failed to determine listening address");
   }
 
+  const localUrl = advertisedListenUrl(host, address.port);
   const server: SyncServer = {
     host: address.address,
     port: address.port,
-    url: `ws://${host}:${address.port}`,
+    url: localUrl,
     store,
     getRoom: (name) => rooms.get(name),
     listRooms: () => [...rooms.values()].map((room) => room.stats()),
@@ -171,9 +161,41 @@ export async function startSyncServer(
   };
 
   console.log(
-    `[codesync] listening on ${server.url} persistence=${store.kind}`
+    `[codesync] listening bind=${host}:${address.port} url=${localUrl} public=${options.publicWsUrl ?? "unset"} env=${environment} persistence=${store.kind}`
   );
   return server;
+}
+
+async function writeProbe(
+  res: http.ServerResponse,
+  store: DocumentStore,
+  environment: NodeEnvironment,
+  readiness: boolean
+): Promise<void> {
+  try {
+    await store.ping();
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        ok: true,
+        status: readiness ? "ready" : "ok",
+        persistence: store.kind,
+        database: "connected",
+        environment
+      })
+    );
+  } catch {
+    res.writeHead(503, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        ok: false,
+        status: readiness ? "not-ready" : "degraded",
+        persistence: store.kind,
+        database: "unavailable",
+        environment
+      })
+    );
+  }
 }
 
 function getOrCreateRoom(

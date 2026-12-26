@@ -1,4 +1,18 @@
 export {
+  advertisedListenUrl,
+  isBindAllHost,
+  isLoopbackHostname,
+  loadRuntimeConfig,
+  normalizeSyncServerUrl,
+  parseNodeEnvironment,
+  redactSecrets,
+  type ConfigResult,
+  type LogLevel,
+  type NodeEnvironment,
+  type RuntimeConfig
+} from "./runtimeConfig.js";
+
+export {
   colorForName,
   COLLABORATOR_COLORS,
   DEFAULT_HOST,

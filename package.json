@@ -16,6 +16,8 @@
     "test:watch": "vitest",
     "dev:server": "npm run dev -w @codesync/sync-server",
     "start:server": "npm run start -w @codesync/sync-server",
+    "start:server:prod": "NODE_ENV=production npm run start -w @codesync/sync-server",
+    "start:stack": "docker compose --profile app up --build",
     "watch:extension": "npm run watch -w codesync",
     "dev:hosts": "npm run build -w codesync && bash scripts/launch-two-hosts.sh",
     "dev:host:a": "bash scripts/launch-extension-host.sh a",

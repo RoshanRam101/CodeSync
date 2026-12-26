@@ -301,20 +301,20 @@ While a device is offline, its local files cannot be updated remotely. CodeSync 
 - [x] Host continues editing the original local project
 
 ### Phase 7 — Reliability and Deployment
-- [ ] Implement authentication and workspace permissions
+- [x] Production configuration, health/readiness, container image, and deployment docs (Milestone 6.1)
+- [ ] Implement authentication and workspace permissions (Phase 6.2)
 - [ ] Add automated concurrency and reconnection tests
 - [ ] Implement version history and recovery
-- [ ] Containerize backend services
 - [ ] Configure CI/CD
-- [ ] Deploy persistent synchronization infrastructure
+- [ ] Deploy persistent synchronization infrastructure on a public host
 
 ---
 
 ## Project Status
 
-**Status: Milestone 5.5 complete (safe joining and virtual workspaces)**
+**Status: Milestone 6.1 complete (production configuration; not publicly authenticated)**
 
-The repository now contains a durable local prototype with collaborator awareness, project sessions, optional server-enforced locks, and non-destructive project joining:
+The repository now contains a durable local prototype with collaborator awareness, project sessions, optional server-enforced locks, non-destructive project joining, and a production-ready **configuration** path for the Node.js sync server:
 
 - TypeScript monorepo with a VS Code extension, Yjs WebSocket server, and shared libraries
 - Real-time collaborative editing of one selected file **or** an entire workspace
@@ -328,9 +328,10 @@ The repository now contains a durable local prototype with collaborator awarenes
 - Optional session-wide protected editing with whole-file and range locks
 - Default virtual join (`codesync://`) that never writes the joiner’s existing local files
 - Explicit local checkout, existing-folder conflict review, and snapshot export
-- Automated protocol, persistence, awareness, project, lock, and join-safety tests
+- Automated protocol, persistence, awareness, project, lock, join-safety, and production-config tests
+- Environment-based listen address, `wss://` client URLs, `/health` + `/ready`, Docker image, and documented PostgreSQL migrations
 
-Not in Milestone 5.5: authentication, cloud hosting, browser IDE, Git, version history, or fully lazy Yjs sync (the room still transfers the whole document; virtual join only avoids **disk** writes).
+Not in this milestone: authentication, public cloud deployment, VSIX publishing, browser IDE, Git, version history, or fully lazy Yjs sync (the room still transfers the whole document; virtual join only avoids **disk** writes). **Do not expose the server on a public network until Phase 6.2.**
 
 ---
 
@@ -347,8 +348,9 @@ CodeSync/
 │   └── shared/             # Protocol constants, IDs, Yjs text helpers, project model, locks
 ├── tests/                  # Protocol and PostgreSQL integration tests
 ├── fixtures/               # Sample workspaces for two Extension Hosts
-├── docker-compose.yml      # Local PostgreSQL 16
-├── .env.example            # Database URL template (no secrets)
+├── docker-compose.yml      # Local PostgreSQL 16; optional `app` profile for the sync server
+├── Dockerfile              # Production image for the sync server
+├── .env.example            # Environment template (no secrets)
 └── package.json            # npm workspaces root
 ```
 
@@ -500,7 +502,10 @@ npm run build
 npm run dev:server
 ```
 
-The server listens on `ws://127.0.0.1:1234` and `http://127.0.0.1:1234/health`. Health reports `persistence: "postgres"` and `database: "connected"` when PostgreSQL is up.
+The server listens on `ws://127.0.0.1:1234`. HTTP probes:
+
+- `GET /health` — process is up and PostgreSQL answers (`ok`, `persistence`, `database`). It does **not** list rooms or document contents.
+- `GET /ready` — same database check; use this for orchestrator readiness.
 
 ### Manual test with two editor windows
 
@@ -566,8 +571,10 @@ Automated coverage for restart, stale-file rejoin, and offline Yjs merge lives i
 | `npm run db:up` | Start PostgreSQL 16 with a named volume (`codesync-pgdata`) |
 | `npm run db:migrate` | Apply `apps/sync-server/migrations` (also runs automatically on server start) |
 | `npm run dev:server` | Start the sync server with watch mode (`DATABASE_URL` required) |
-| `npm run start:server` | Start the sync server once |
-| `Ctrl+C` | Stop the sync server; waits for outstanding persists |
+| `npm run start:server` | Start the sync server once (development defaults) |
+| `npm run start:server:prod` | Same CLI with `NODE_ENV=production` (bind `0.0.0.0` unless `HOST` is set) |
+| `npm run start:stack` | Build and run Postgres **and** the sync-server container (`--profile app`) |
+| `Ctrl+C` | Stop the sync server; drains rooms and waits for outstanding persists |
 | `npm run db:down` | Stop the Postgres container **without** deleting the volume |
 | `npm test` | Protocol, awareness, and PostgreSQL integration tests |
 | `npm run db:psql` | Inspect rows: `\dt` then `SELECT session_id, length(yjs_state), left(content_preview, 80), updated_at FROM sessions;` |
@@ -876,6 +883,115 @@ Do **not** treat these steps as already passed. Confirm them yourself.
 
 ---
 
+## Milestone 6.1 — Cloud deployment readiness
+
+Phase 6.1 prepares the **existing** Node.js WebSocket server and PostgreSQL store for a managed host. It does **not** add authentication, publish a VSIX, or create cloud resources. Local `ws://127.0.0.1:1234` development is unchanged.
+
+**This server is not safe for public access.** Treat any deployment as a private, firewalled experiment until Phase 6.2.
+
+### Environment variables
+
+| Variable | Development default | Production |
+| --- | --- | --- |
+| `NODE_ENV` | `development` | `production` |
+| `HOST` | `127.0.0.1` | `0.0.0.0` (container / PaaS bind) |
+| `PORT` | `1234` | Platform port, or `1234` |
+| `DATABASE_URL` | Required by the CLI | Required. Prefer `sslmode=require` on managed Postgres |
+| `PUBLIC_WS_URL` | optional `ws://127.0.0.1:1234` | **Required in practice:** `wss://your-host`. Plain `ws://` is rejected unless the host is loopback |
+| `LOG_LEVEL` | `info` | `info` |
+| `CODESYNC_DB_CONNECT_RETRIES` | `3` | `8` |
+| `CODESYNC_DB_CONNECT_RETRY_MS` | `500` | `500` |
+
+Copy `.env.example` to `.env` for local use. Do not commit `.env`. Do not put production passwords in the repository or in Compose files that you publish.
+
+Startup fails closed if `DATABASE_URL` is missing, `PORT` is invalid, or production `PUBLIC_WS_URL` is a non-loopback `ws://` URL.
+
+### TLS and reverse proxies
+
+The Node process still speaks **plain HTTP and `ws://` on its listen port**. Terminate TLS at a reverse proxy, load balancer, or managed HTTPS service:
+
+1. Proxy `https://sync.example.com` and WebSocket upgrades to `http://127.0.0.1:1234` (or the container port).
+2. Set `PUBLIC_WS_URL=wss://sync.example.com`.
+3. In VS Code: **Settings → CodeSync: Server Url** = `wss://sync.example.com` (`https://` is accepted and stored as `wss://`).
+
+The upgrade handler only needs the session ID path (`/cs-…`). It does not read `X-Forwarded-*` headers.
+
+### Database migrations
+
+SQL files in `apps/sync-server/migrations/` are applied in name order on every successful PostgreSQL connect (`001_create_sessions.sql`, `002_session_kind.sql`). They are idempotent (`IF NOT EXISTS` / compatible `ALTER`). `npm run db:migrate` is the same path without leaving the server running. Add new numbered files; never rewrite applied production files in place.
+
+### Container and provider start
+
+```bash
+# Local Postgres only (unchanged)
+npm run db:up
+npm run start:server
+
+# Optional: Postgres + sync-server containers (binds 127.0.0.1:1234)
+npm run start:stack
+
+# PaaS / VM: set secrets in the host, then
+npm ci
+NODE_ENV=production HOST=0.0.0.0 PORT=$PORT DATABASE_URL=... PUBLIC_WS_URL=wss://... npm run start:server
+```
+
+The `Dockerfile` runs `npx tsx apps/sync-server/src/cli.ts` as user `node`, exposes `1234`, and health-checks `/ready`. Managed Node hosts can use the same start command without Docker.
+
+**Graceful shutdown:** `SIGINT` / `SIGTERM` persist in-memory rooms, close WebSockets, then exit. Database connect retries cover slow Postgres boots.
+
+Logs include bind address, advertised URL, room IDs, and client counts. They do **not** print `DATABASE_URL`, file contents, or `content_preview`.
+
+### Configure the VS Code extension
+
+| Environment | `codesync.serverUrl` |
+| --- | --- |
+| Local fixtures / `npm run dev:hosts` | `ws://127.0.0.1:1234` (already set) |
+| Hosted TLS | `wss://sync.example.com` |
+
+Restart the extension host after changing the setting. Join/start then uses that URL. Invalid URLs (credentials, query strings, `file:`) are rejected with an error instead of connecting to localhost silently.
+
+### Recommended low-cost hosts (estimates, not a purchase)
+
+Do not create these resources from this repository. Approximate public list prices as of 2026; confirm current pricing before buying.
+
+| Option | Role | Rough monthly cost |
+| --- | --- | --- |
+| [Render](https://render.com) Starter web service + Starter Postgres | Node + DB | ~$7 + ~$7 |
+| [Railway](https://railway.app) Hobby | Node + plugin Postgres | usage-based, often ~$5–15 |
+| [Fly.io](https://fly.io) shared VM + [Neon](https://neon.tech) or [Supabase](https://supabase.com) Postgres | split compute/DB | Fly ~$5–10; Neon/Supabase have free/launch tiers |
+| A single $5–6 VPS (Hetzner, DigitalOcean) + Caddy | you terminate TLS | ~$5–6 + domain |
+
+Prefer a provider that terminates HTTPS and WebSocket upgrades for you. Keep PostgreSQL **not** reachable from the public internet.
+
+### Security risks deferred to Phase 6.2
+
+The following are **known gaps**. Milestone 6.1 does not close them.
+
+| Area | Risk today |
+| --- | --- |
+| Authentication | None. Anyone who can reach the WebSocket port can create or join sessions |
+| Session authorization | Session IDs are unguessable-ish (`cs-` + 8 hex) but are capabilities: knowledge of the ID is full access |
+| Transport | Local `ws://` is plaintext. Production **must** use `wss://` via a proxy; the Node process does not terminate TLS |
+| Rate limiting | None on HTTP, upgrades, or Yjs messages |
+| Payload limits | Awareness and lock frames have size caps; **Yjs document updates are not size-capped on the server** (project files are capped at 512 KB **in the extension**) |
+| Database credentials | `DATABASE_URL` is the secret. Compose’s `codesync/codesync` is for localhost only |
+| Source confidentiality | `sessions.yjs_state` is the full CRDT; `content_preview` is derived text/paths. A leaked DB dump is the project |
+| Reconnect / stale sessions | Rooms persist until you drop the row. There is no expiry, membership list, or revoke-other-clients API |
+| Display names | Labels, not identities. Locks use per-connection owner IDs |
+
+Until Phase 6.2 ships authentication, run the stack on loopback, a VPN, or a private network. Do not publish the port.
+
+### Local regression after 6.1 (not claimed passed)
+
+1. `cp .env.example .env` if needed, `npm run db:up`, `npm run start:server`.
+2. `curl -s http://127.0.0.1:1234/health` and `/ready` should show `"database":"connected"` and must **not** list room names.
+3. `npm run dev:hosts` and run a file-session edit both ways on `ws://127.0.0.1:1234`.
+4. Stop the server with `Ctrl+C`; `/health` should fail. Restart and rejoin the same session ID (Postgres still up).
+5. Set `codesync.serverUrl` to an invalid value (`file:///tmp`) and confirm Start/Join shows an error.
+6. Restore `ws://127.0.0.1:1234`. Do **not** point the fixtures at a public host for this check.
+
+---
+
 ## Known Limitations (Milestone 5.5)
 
 - Binary files and files larger than 512 KB are not collaboratively merged. They may appear as omitted manifest entries.
@@ -899,7 +1015,8 @@ Do **not** treat these steps as already passed. Confirm them yourself.
 - Adding a `codesync://` folder uses a multi-root workspace. Leave removes that virtual folder and does not delete other roots.
 - Create Local Copy and Sync Existing Folder also add a workspace folder and can reload the extension. Resume metadata reconnects that recorded folder. Restore does not rewrite files already on disk. Unsynced local disk bytes that never entered Yjs can still be overwritten later by an accepted remote persist.
 - There is no `@vscode/test-electron` extension-host suite; reload is covered by persist/restore unit and PostgreSQL join tests.
-- The development server has no authentication. Do not expose it or PostgreSQL on a public network. Compose binds Postgres to localhost:5432 for local use only.
+- The development server has no authentication. Do not expose it or PostgreSQL on a public network. Compose binds Postgres **and** the optional sync-server port to localhost only.
+- Milestone 6.1 does not make the service safe for the public internet. `wss://` and Docker are transport/ops, not access control.
 - Protected editing is coordination among connected clients, not authenticated access control. Anyone in the session can enable or disable it.
 - Display names are not lock identities. Owner ids are per connection; reconnecting creates a new id and does not keep previous locks.
 - Locks are not written to PostgreSQL. A server restart clears protection and all locks; document text is restored as in Milestone 2/4.

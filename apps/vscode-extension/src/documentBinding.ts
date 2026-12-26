@@ -4,6 +4,7 @@ import {
   isLocalOrigin,
   planInitialSync,
   planProjectHydration,
+  planRemoteTextPersist,
   yTextDeltaToReplaces,
   type ContentChange,
   type InitialSyncPlan,
@@ -14,6 +15,10 @@ import * as Y from "yjs";
 
 export interface EditGuard {
   allowLocalEdit(fileId: string, changes: ContentChange[]): boolean;
+}
+
+export interface RemotePersist {
+  persist(uri: vscode.Uri, text: string): Promise<void>;
 }
 
 /**
@@ -35,15 +40,17 @@ export class DocumentBinding implements vscode.Disposable {
   private synced = false;
   readonly fileId: string;
   private readonly guard: EditGuard | undefined;
+  private readonly persist: RemotePersist | undefined;
 
   constructor(
     private readonly uri: vscode.Uri,
     private readonly ydoc: Y.Doc,
     private readonly ytext: Y.Text,
-    options?: { fileId?: string; guard?: EditGuard }
+    options?: { fileId?: string; guard?: EditGuard; persist?: RemotePersist }
   ) {
     this.fileId = options?.fileId ?? FILE_SESSION_LOCK_ID;
     this.guard = options?.guard;
+    this.persist = options?.persist;
     this.disposables.push(
       vscode.workspace.onDidChangeTextDocument((event) => {
         this.onEditorChange(event);
@@ -104,6 +111,10 @@ export class DocumentBinding implements vscode.Disposable {
       return planProjectHydration(shared, local, "joiner");
     }
     return planInitialSync(shared, local);
+  }
+
+  static flush(): Promise<void> {
+    return DocumentBinding.editChain;
   }
 
   dispose(): void {
@@ -208,6 +219,13 @@ export class DocumentBinding implements vscode.Disposable {
         const applied = await vscode.workspace.applyEdit(edit);
         if (!applied) {
           console.warn("[codesync] WorkspaceEdit was not applied");
+          return;
+        }
+        const document = this.currentDocument();
+        if (document && this.persist) {
+          await this.persist.persist(document.uri, document.getText());
+        } else if (document && document.uri.scheme === "file") {
+          await persistFileDocument(document);
         }
       } finally {
         this.applyingRemote = false;
@@ -219,5 +237,40 @@ export class DocumentBinding implements vscode.Disposable {
       () => undefined
     );
     await pending;
+  }
+}
+
+async function persistFileDocument(document: vscode.TextDocument): Promise<void> {
+  const plan = planRemoteTextPersist({
+    backing: "disk",
+    scheme: document.uri.scheme,
+    fileIsOpen: true,
+    originIsLocal: false
+  });
+  if (plan === "skip") {
+    return;
+  }
+  try {
+    if (plan === "save-open" && document.isDirty) {
+      const saved = await document.save();
+      if (saved) {
+        return;
+      }
+    }
+    await vscode.workspace.fs.writeFile(
+      document.uri,
+      new TextEncoder().encode(document.getText())
+    );
+  } catch {
+    try {
+      await vscode.workspace.fs.writeFile(
+        document.uri,
+        new TextEncoder().encode(document.getText())
+      );
+    } catch (error) {
+      void vscode.window.showWarningMessage(
+        `CodeSync could not write ${document.uri.fsPath} after a remote edit. ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
   }
 }

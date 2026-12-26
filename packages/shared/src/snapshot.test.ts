@@ -16,6 +16,9 @@ import {
   relativeFromVirtualParts,
   safeJoinDestination,
   sharedTextMap,
+  persistRemoteDelete,
+  persistRemoteMove,
+  persistRemoteTextFile,
   writeSnapshotToDisk
 } from "./snapshot.js";
 
@@ -151,5 +154,23 @@ describe("project snapshot and join safety", () => {
     await fs.writeFile(path.join(root, "src/main.ts"), "calc");
     const map = await collectLocalTextMap(root);
     expect(map.get("src/main.ts")).toBe("calc");
+  });
+
+  it("overwrites an existing checkout file and refuses path traversal", async () => {
+    const dest = await tempDir();
+    const other = await tempDir();
+    await fs.writeFile(path.join(other, "secret.ts"), "secret");
+    const written = await writeSnapshotToDisk(dest, checkoutEntries(websiteDoc()));
+    expect(written.ok).toBe(true);
+    expect((await persistRemoteTextFile(dest, "src/main.ts", "remote-website")).ok).toBe(
+      true
+    );
+    expect(await fs.readFile(path.join(dest, "src/main.ts"), "utf8")).toBe(
+      "remote-website"
+    );
+    expect((await persistRemoteMove(dest, "src/main.ts", "src/app.ts")).ok).toBe(true);
+    expect((await persistRemoteDelete(dest, "README.md")).ok).toBe(true);
+    expect((await persistRemoteTextFile(dest, "../secret.ts", "pwned")).ok).toBe(false);
+    expect(await fs.readFile(path.join(other, "secret.ts"), "utf8")).toBe("secret");
   });
 });

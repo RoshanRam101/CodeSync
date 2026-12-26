@@ -7,6 +7,7 @@ import {
   isLocalOrigin,
   planProjectHydration,
   planProjectMaterialize,
+  planRemoteTextPersist,
   yTextDeltaToReplaces,
   type ContentChange,
   type TextReplace,
@@ -73,7 +74,9 @@ class ProjectEditor {
     public text: string,
     private readonly ydoc: Y.Doc,
     private readonly ytext: Y.Text,
-    role: "host" | "joiner"
+    role: "host" | "joiner",
+    private readonly disk?: Map<string, string>,
+    private readonly diskPath?: string
   ) {
     this.ytext.observe((event, transaction) => {
       if (isLocalOrigin(transaction.origin)) {
@@ -117,6 +120,18 @@ class ProjectEditor {
         this.text.slice(0, replace.offset) +
         replace.text +
         this.text.slice(replace.offset + replace.length);
+    }
+    if (!this.disk || !this.diskPath) {
+      return;
+    }
+    const plan = planRemoteTextPersist({
+      backing: "disk",
+      scheme: "file",
+      fileIsOpen: true,
+      originIsLocal: false
+    });
+    if (plan !== "skip") {
+      this.disk.set(this.diskPath, this.text);
     }
   }
 }
@@ -294,6 +309,45 @@ describe("project live binding over the sync server", () => {
     expect(getFileText(alice.ydoc, mainId)?.toString()).toBe(
       getFileText(bob.ydoc, mainId)?.toString()
     );
+  });
+
+  it("writes accepted remote edits onto a checkout disk map without a save step", async () => {
+    const room = `cs-persist-${Math.random().toString(36).slice(2, 10)}`;
+    const server = await start();
+    const alice = track(connectClient(server.url, room));
+    await waitForSync(alice.provider);
+    importLocalTree(alice.ydoc, [
+      { path: "src/main.ts", kind: "file", content: HOST_MAIN }
+    ]);
+    const aliceEditors = bindOpenFiles(
+      alice.ydoc,
+      { "src/main.ts": HOST_MAIN },
+      "host"
+    );
+    await server.getRoom(room)?.waitForIdle();
+
+    const bob = track(connectClient(server.url, room));
+    await waitForSync(bob.provider);
+    await waitFor(() => findEntryByPath(bob.ydoc, "src/main.ts") !== null);
+    const disk = new Map([["src/main.ts", HOST_MAIN]]);
+    const entry = findEntryByPath(bob.ydoc, "src/main.ts");
+    const ytext = entry ? getFileText(bob.ydoc, entry.id) : null;
+    if (!entry || !ytext) {
+      throw new Error("missing shared text");
+    }
+    const bobEditor = new ProjectEditor(
+      HOST_MAIN,
+      bob.ydoc,
+      ytext,
+      "joiner",
+      disk,
+      "src/main.ts"
+    );
+
+    aliceEditors.get("src/main.ts")?.insert(HOST_MAIN.length, "\n// persist-me");
+    await waitFor(() => bobEditor.text.includes("// persist-me"));
+    expect(disk.get("src/main.ts")).toBe(bobEditor.text);
+    expect(disk.get("src/main.ts")).toContain("// persist-me");
   });
 
   it("hydrates every project file, including closed ones, then live-edits independently", async () => {

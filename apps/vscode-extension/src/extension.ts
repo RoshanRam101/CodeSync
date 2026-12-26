@@ -5,6 +5,8 @@ import { SessionController } from "./session.js";
 import { StatusBarController } from "./statusBar.js";
 import { CodeSyncFileSystem } from "./virtualFs.js";
 
+let sessions: SessionController | undefined;
+
 export function activate(context: vscode.ExtensionContext): void {
   const virtualFs = new CodeSyncFileSystem();
   virtualFs.markPendingFromWorkspace();
@@ -18,7 +20,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const statusBar = new StatusBarController();
   const collaboratorsView = new CollaboratorsView();
   const locksView = new LocksView();
-  const sessions = new SessionController(
+  sessions = new SessionController(
     context,
     statusBar,
     collaboratorsView,
@@ -89,7 +91,8 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 }
 
-export function deactivate(): void {
-  // SessionController.dispose persists virtual resume and does not remove
-  // the codesync:// folder, so a multi-root reload can reconnect.
+export function deactivate(): Thenable<void> | undefined {
+  // Flush accepted remote disk writes, then leave the codesync:// folder
+  // in place so a multi-root reload can reconnect.
+  return sessions?.shutdown();
 }

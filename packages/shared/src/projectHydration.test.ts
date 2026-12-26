@@ -11,6 +11,7 @@ import {
   formatHydrationTrace,
   missingFileTexts,
   planProjectMaterialize,
+  planRemoteTextPersist,
   projectTextFiles
 } from "./projectHydration.js";
 
@@ -101,5 +102,53 @@ describe("planProjectMaterialize", () => {
         action: "write-disk"
       })
     ).not.toContain("host");
+  });
+});
+
+describe("planRemoteTextPersist", () => {
+  it("saves open checkout files and writes closed ones", () => {
+    expect(
+      planRemoteTextPersist({
+        backing: "disk",
+        scheme: "file",
+        fileIsOpen: true,
+        originIsLocal: false
+      })
+    ).toBe("save-open");
+    expect(
+      planRemoteTextPersist({
+        backing: "disk",
+        scheme: "file",
+        fileIsOpen: false,
+        originIsLocal: false
+      })
+    ).toBe("write-disk");
+  });
+
+  it("does not persist local typing, virtual files, or non-file URIs", () => {
+    expect(
+      planRemoteTextPersist({
+        backing: "disk",
+        scheme: "file",
+        fileIsOpen: true,
+        originIsLocal: true
+      })
+    ).toBe("skip");
+    expect(
+      planRemoteTextPersist({
+        backing: "virtual",
+        scheme: "codesync",
+        fileIsOpen: true,
+        originIsLocal: false
+      })
+    ).toBe("skip");
+    expect(
+      planRemoteTextPersist({
+        backing: "disk",
+        scheme: "codesync",
+        fileIsOpen: false,
+        originIsLocal: false
+      })
+    ).toBe("skip");
   });
 });

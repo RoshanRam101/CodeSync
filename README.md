@@ -836,7 +836,7 @@ local ~/Website   -->  Y.Doc room  -->  virtual codesync://cs-…/   (default)
 | --- | --- |
 | Host (Start Project Collaboration) | Stays in the opened folder. Eligible files are published. Local edits and authorized remote edits write that folder. |
 | Joiner, virtual (default) | A `codesync://<session-id>/` workspace folder. Backed only by the shared Y.Doc. The previously open disk folder is not used as storage. |
-| Joiner, local copy | Files are written only into a new **empty** folder, then that copy live-syncs. |
+| Joiner, local copy | Files are written only into a new **empty** folder, then that copy live-syncs. Accepted remote CRDT updates are written to those `file://` paths automatically (no Cmd+S). |
 | Joiner, existing folder | Compare, preview, per-conflict keep-local vs use-shared (backed up). Local-only files stay and are not published. |
 | Export | Snapshot to an empty folder. No `ProjectWorkspace` is attached. Live sync requires an explicit later checkout or start. |
 
@@ -869,7 +869,7 @@ Do **not** treat these steps as already passed. Confirm them yourself.
 7. B: **Leave Project Collaboration**. Calculator is still unchanged.
 8. B rejoins virtually. Shared edits are present. Calculator is still unchanged.
 9. **Export Shared Project** to a new empty folder. Contents match the shared snapshot. Calculator is unchanged. Editing the export does not update Roshan.
-10. **Join** again → **Create Local Copy** into another empty folder. Edits there live-sync with Roshan. Calculator is unchanged.
+10. **Join** again → **Create Local Copy** into another empty folder. Edits there live-sync with Roshan. Calculator is unchanged. Open the checkout in a **separate** regular VS Code window. Roshan edits `src/main.ts`. Bob’s CodeSync editor updates, and the separate window’s on-disk file updates **without** Bob pressing Cmd+S. Repeat for **Sync Existing Folder**. **Open Virtual Workspace** must still leave Calculator (and any other local folder) untouched. **Export Shared Project** remains a static snapshot.
 11. Protected editing: lock a virtual file; the other user cannot edit/rename/delete it.
 12. Cancel a join after entering the ID: no disk writes.
 13. Sync Existing Folder against a folder that already has files: keep-local leaves those bytes in place and does not publish them.
@@ -891,7 +891,7 @@ Do **not** treat these steps as already passed. Confirm them yourself.
 - After a persist failure, other clients do not receive the update until a later successful save. The in-memory room may be ahead of PostgreSQL until that retry.
 - If PostgreSQL goes down after the server has already started, existing rooms keep serving in-memory state; new persists fail closed (no broadcast). New rooms cannot be restored.
 - If two clients seed an empty **file** room at the exact same instant with different local files, Yjs will merge both inserts (possible duplication). Join sequentially after the first seed for predictable results.
-- Shared text is written into the editor buffer. Host and local-copy joiners also write disk. Virtual joiners do not. File-session save-to-disk is still a normal VS Code save.
+- Shared text is written into the editor buffer. Host, Create Local Copy, and Sync Existing Folder sessions also write accepted remote text to `file://` disk automatically, including when the file is already open. Virtual joiners do not write disk. Export is a one-shot snapshot with no live persist. Local typing stays dirty until the user saves, unless a later accepted remote update is persisted (that persist writes the merged CRDT text).
 - Virtual workspaces are not ordinary folders. TypeScript language service, Git, the integrated terminal, debugging, and many extensions expect `file://` paths and will not work the same way. Use Create Local Copy when you need those tools.
 - The Yjs handshake still downloads the room snapshot into memory. Virtual join only skips writing that snapshot onto the joiner’s existing disk.
 - Checkout and export require an empty destination. Occupied folders must use Sync Existing Folder (with review) or a different path.

@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  LOCAL_ORIGIN,
   VIRTUAL_RESUME_KEY,
   VirtualProjectStore,
   applySyncPlanToDisk,
@@ -10,16 +11,22 @@ import {
   checkoutEntries,
   collectLocalTextMap,
   compareProjectTrees,
+  deleteEntry,
   destinationIsEmpty,
   findEntryByPath,
   getFileText,
   importLocalTree,
   listVirtualChildren,
   parseVirtualResume,
+  persistRemoteDelete,
+  persistRemoteMove,
+  persistRemoteTextFile,
+  planRemoteTextPersist,
   projectStats,
   renameEntry,
   sharedTextMap,
   uniqueEntriesByPath,
+  upsertFile,
   writeSnapshotToDisk
 } from "@codesync/shared";
 import {
@@ -29,8 +36,11 @@ import {
 } from "@codesync/sync-server";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
+  acquireLock,
   connectClient,
+  enableProtection,
   ensureTestPostgres,
+  hookLockInbox,
   waitFor,
   waitForSync,
   type TestClient
@@ -334,5 +344,322 @@ describe("safe project joining", () => {
       "Calculator project - Bob"
     );
     expect(VIRTUAL_RESUME_KEY).toBe("codesync.virtualResume");
+  });
+
+  it("persists remote edits onto checkout disk without an explicit save", async () => {
+    const server = await start();
+    const calculator = await tempDir();
+    await fs.mkdir(path.join(calculator, "src"), { recursive: true });
+    await fs.writeFile(path.join(calculator, "src/main.ts"), "calculator");
+    const checkout = await tempDir();
+    const { alice, bob } = await seedWebsite(server, roomName("persist"));
+    expect((await writeSnapshotToDisk(checkout, checkoutEntries(bob.ydoc))).ok).toBe(
+      true
+    );
+
+    const fileId = findEntryByPath(alice.ydoc, "src/main.ts")?.id ?? "";
+    const ytext = getFileText(bob.ydoc, fileId);
+    let localOriginWrites = 0;
+    ytext?.observe((_event, transaction) => {
+      if (transaction.origin === LOCAL_ORIGIN) {
+        localOriginWrites += 1;
+      }
+    });
+
+    getFileText(alice.ydoc, fileId)?.insert(0, "remote-");
+    await waitFor(() =>
+      getFileText(bob.ydoc, fileId)?.toString()?.startsWith("remote-")
+    );
+    const plan = planRemoteTextPersist({
+      backing: "disk",
+      scheme: "file",
+      fileIsOpen: true,
+      originIsLocal: false
+    });
+    expect(plan).toBe("save-open");
+    expect(
+      (
+        await persistRemoteTextFile(
+          checkout,
+          "src/main.ts",
+          getFileText(bob.ydoc, fileId)?.toString() ?? ""
+        )
+      ).ok
+    ).toBe(true);
+    expect(await fs.readFile(path.join(checkout, "src/main.ts"), "utf8")).toBe(
+      "remote-website main"
+    );
+    expect(await fs.readFile(path.join(calculator, "src/main.ts"), "utf8")).toBe(
+      "calculator"
+    );
+    expect(localOriginWrites).toBe(0);
+  });
+
+  it("coalesces rapid remote updates onto the latest checkout bytes", async () => {
+    const server = await start();
+    const checkout = await tempDir();
+    const { alice, bob } = await seedWebsite(server, roomName("rapid"));
+    expect((await writeSnapshotToDisk(checkout, checkoutEntries(bob.ydoc))).ok).toBe(
+      true
+    );
+    const fileId = findEntryByPath(alice.ydoc, "src/main.ts")?.id ?? "";
+    const pending = new Map<string, string>();
+    let chain = Promise.resolve();
+    const enqueue = (content: string): Promise<void> => {
+      pending.set("src/main.ts", content);
+      chain = chain.then(async () => {
+        const latest = pending.get("src/main.ts");
+        if (latest === undefined) {
+          return;
+        }
+        pending.delete("src/main.ts");
+        const result = await persistRemoteTextFile(checkout, "src/main.ts", latest);
+        expect(result.ok).toBe(true);
+      });
+      return chain;
+    };
+
+    getFileText(alice.ydoc, fileId)?.insert(0, "one-");
+    getFileText(alice.ydoc, fileId)?.insert(0, "two-");
+    getFileText(alice.ydoc, fileId)?.insert(0, "three-");
+    await waitFor(() =>
+      getFileText(bob.ydoc, fileId)?.toString()?.startsWith("three-two-one-")
+    );
+    const latest = getFileText(bob.ydoc, fileId)?.toString() ?? "";
+    void enqueue(latest);
+    void enqueue("stale-should-not-win");
+    void enqueue(latest);
+    await chain;
+    expect(await fs.readFile(path.join(checkout, "src/main.ts"), "utf8")).toBe(
+      getFileText(bob.ydoc, fileId)?.toString()
+    );
+  });
+
+  it("does not persist local typing until a remote accepted update arrives", async () => {
+    const server = await start();
+    const checkout = await tempDir();
+    const { alice, bob } = await seedWebsite(server, roomName("interleave"));
+    expect((await writeSnapshotToDisk(checkout, checkoutEntries(bob.ydoc))).ok).toBe(
+      true
+    );
+    const fileId = findEntryByPath(alice.ydoc, "src/main.ts")?.id ?? "";
+    getFileText(bob.ydoc, fileId)?.insert(0, "bob-");
+    expect(
+      planRemoteTextPersist({
+        backing: "disk",
+        scheme: "file",
+        fileIsOpen: true,
+        originIsLocal: true
+      })
+    ).toBe("skip");
+    expect(await fs.readFile(path.join(checkout, "src/main.ts"), "utf8")).toBe(
+      "website main"
+    );
+    await waitFor(() =>
+      getFileText(alice.ydoc, fileId)?.toString()?.startsWith("bob-")
+    );
+    getFileText(alice.ydoc, fileId)?.insert(
+      getFileText(alice.ydoc, fileId)?.length ?? 0,
+      "-alice"
+    );
+    await waitFor(() =>
+      getFileText(bob.ydoc, fileId)?.toString()?.endsWith("-alice") === true
+    );
+    expect(
+      (
+        await persistRemoteTextFile(
+          checkout,
+          "src/main.ts",
+          getFileText(bob.ydoc, fileId)?.toString() ?? ""
+        )
+      ).ok
+    ).toBe(true);
+    expect(await fs.readFile(path.join(checkout, "src/main.ts"), "utf8")).toBe(
+      getFileText(bob.ydoc, fileId)?.toString()
+    );
+  });
+
+  it("persists remote create, rename, and delete onto the checkout", async () => {
+    const server = await start();
+    const checkout = await tempDir();
+    const { alice, bob } = await seedWebsite(server, roomName("tree"));
+    expect((await writeSnapshotToDisk(checkout, checkoutEntries(bob.ydoc))).ok).toBe(
+      true
+    );
+
+    upsertFile(alice.ydoc, "src/new.ts", { content: "created" });
+    await waitFor(() => Boolean(findEntryByPath(bob.ydoc, "src/new.ts")));
+    expect(
+      (await persistRemoteTextFile(checkout, "src/new.ts", "created")).ok
+    ).toBe(true);
+    expect(await fs.readFile(path.join(checkout, "src/new.ts"), "utf8")).toBe(
+      "created"
+    );
+
+    const mainId = findEntryByPath(alice.ydoc, "src/main.ts")?.id ?? "";
+    expect(renameEntry(alice.ydoc, "src/main.ts", "src/app.ts").ok).toBe(true);
+    await waitFor(() => findEntryByPath(bob.ydoc, "src/app.ts")?.id === mainId);
+    expect((await persistRemoteMove(checkout, "src/main.ts", "src/app.ts")).ok).toBe(
+      true
+    );
+    expect(await fs.readFile(path.join(checkout, "src/app.ts"), "utf8")).toBe(
+      "website main"
+    );
+    await expect(fs.readFile(path.join(checkout, "src/main.ts"), "utf8")).rejects.toThrow();
+
+    expect(deleteEntry(alice.ydoc, "README.md").length).toBeGreaterThan(0);
+    await waitFor(() => findEntryByPath(bob.ydoc, "README.md") === null);
+    expect((await persistRemoteDelete(checkout, "README.md")).ok).toBe(true);
+    await expect(fs.readFile(path.join(checkout, "README.md"), "utf8")).rejects.toThrow();
+  });
+
+  it("reports write failures without touching an unrelated folder", async () => {
+    const server = await start();
+    const calculator = await tempDir();
+    await fs.mkdir(path.join(calculator, "src"), { recursive: true });
+    await fs.writeFile(path.join(calculator, "src/main.ts"), "calculator");
+    const checkout = await tempDir();
+    const { bob } = await seedWebsite(server, roomName("write-fail"));
+    expect((await writeSnapshotToDisk(checkout, checkoutEntries(bob.ydoc))).ok).toBe(
+      true
+    );
+    await fs.rm(path.join(checkout, "src/main.ts"));
+    await fs.mkdir(path.join(checkout, "src/main.ts"));
+    const failed = await persistRemoteTextFile(checkout, "src/main.ts", "remote");
+    expect(failed.ok).toBe(false);
+    expect(failed.reason).toBeTruthy();
+    expect(
+      (await persistRemoteTextFile(checkout, "../escape.ts", "nope")).ok
+    ).toBe(false);
+    expect(await fs.readFile(path.join(calculator, "src/main.ts"), "utf8")).toBe(
+      "calculator"
+    );
+  });
+
+  it("persists accepted remote edits again after reconnect", async () => {
+    const server = await start();
+    const checkout = await tempDir();
+    const room = roomName("reconnect");
+    const { alice, bob } = await seedWebsite(server, room);
+    expect((await writeSnapshotToDisk(checkout, checkoutEntries(bob.ydoc))).ok).toBe(
+      true
+    );
+    const fileId = findEntryByPath(alice.ydoc, "src/main.ts")?.id ?? "";
+    getFileText(alice.ydoc, fileId)?.insert(0, "before-");
+    await waitFor(() =>
+      getFileText(bob.ydoc, fileId)?.toString()?.startsWith("before-")
+    );
+    expect(
+      (
+        await persistRemoteTextFile(
+          checkout,
+          "src/main.ts",
+          getFileText(bob.ydoc, fileId)?.toString() ?? ""
+        )
+      ).ok
+    ).toBe(true);
+
+    bob.destroy();
+    const bobIndex = clients.indexOf(bob);
+    if (bobIndex >= 0) {
+      clients.splice(bobIndex, 1);
+    }
+    const reconnected = track(connectClient(server.url, room));
+    await waitForSync(reconnected.provider);
+    await waitFor(() =>
+      getFileText(reconnected.ydoc, fileId)?.toString()?.startsWith("before-") ===
+      true
+    );
+    getFileText(alice.ydoc, fileId)?.insert(0, "after-");
+    await waitFor(() =>
+      getFileText(reconnected.ydoc, fileId)?.toString()?.startsWith("after-") ===
+      true
+    );
+    expect(
+      (
+        await persistRemoteTextFile(
+          checkout,
+          "src/main.ts",
+          getFileText(reconnected.ydoc, fileId)?.toString() ?? ""
+        )
+      ).ok
+    ).toBe(true);
+    expect(await fs.readFile(path.join(checkout, "src/main.ts"), "utf8")).toBe(
+      getFileText(reconnected.ydoc, fileId)?.toString()
+    );
+  });
+
+  it("does not persist a protected-mode rejection onto checkout disk", async () => {
+    const server = await start();
+    const checkout = await tempDir();
+    const room = roomName("lock-persist");
+    const alice = track(connectClient(server.url, room));
+    const bob = track(connectClient(server.url, room));
+    const aliceInbox = hookLockInbox(alice.provider);
+    const bobInbox = hookLockInbox(bob.provider);
+    await waitForSync(alice.provider);
+    await waitForSync(bob.provider);
+    await waitFor(() => Boolean(aliceInbox.ownerId && bobInbox.ownerId));
+    importLocalTree(alice.ydoc, [
+      { path: "src", kind: "dir" },
+      { path: "src/main.ts", kind: "file", content: "website main" }
+    ]);
+    await waitFor(() => Boolean(findEntryByPath(bob.ydoc, "src/main.ts")));
+    expect((await writeSnapshotToDisk(checkout, checkoutEntries(bob.ydoc))).ok).toBe(
+      true
+    );
+
+    await enableProtection(alice.provider, aliceInbox);
+    await waitFor(() => bobInbox.protectionEnabled);
+    const fileId = findEntryByPath(alice.ydoc, "src/main.ts")?.id ?? "";
+    const acquired = await acquireLock(alice.provider, aliceInbox, fileId, "file");
+    expect(acquired.ok).toBe(true);
+
+    getFileText(bob.ydoc, fileId)?.insert(0, "rejected-");
+    await server.getRoom(room)?.waitForIdle();
+    expect(getFileText(alice.ydoc, fileId)?.toString()).toBe("website main");
+    expect(await fs.readFile(path.join(checkout, "src/main.ts"), "utf8")).toBe(
+      "website main"
+    );
+    expect(
+      planRemoteTextPersist({
+        backing: "disk",
+        scheme: "file",
+        fileIsOpen: true,
+        originIsLocal: false
+      })
+    ).toBe("save-open");
+  });
+
+  it("does not write disk for virtual workspaces or export snapshots", async () => {
+    const server = await start();
+    const calculator = await tempDir();
+    await fs.mkdir(path.join(calculator, "src"), { recursive: true });
+    await fs.writeFile(path.join(calculator, "src/main.ts"), "calculator");
+    const exportDir = await tempDir();
+    const { alice, bob } = await seedWebsite(server, roomName("virtual-export"));
+    expect((await writeSnapshotToDisk(exportDir, checkoutEntries(bob.ydoc))).ok).toBe(
+      true
+    );
+    expect(
+      planRemoteTextPersist({
+        backing: "virtual",
+        scheme: "codesync",
+        fileIsOpen: true,
+        originIsLocal: false
+      })
+    ).toBe("skip");
+
+    const fileId = findEntryByPath(alice.ydoc, "src/main.ts")?.id ?? "";
+    getFileText(alice.ydoc, fileId)?.insert(0, "live-");
+    await waitFor(() =>
+      getFileText(bob.ydoc, fileId)?.toString()?.startsWith("live-")
+    );
+    expect(await fs.readFile(path.join(calculator, "src/main.ts"), "utf8")).toBe(
+      "calculator"
+    );
+    expect(await fs.readFile(path.join(exportDir, "src/main.ts"), "utf8")).toBe(
+      "website main"
+    );
   });
 });

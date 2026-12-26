@@ -15,6 +15,7 @@ import {
   missingFileTexts,
   normalizeRelativePath,
   planProjectMaterialize,
+  planRemoteTextPersist,
   relativeFromAbsolute,
   renameEntry,
   uniqueEntriesByPath,
@@ -38,6 +39,8 @@ export class ProjectWorkspace implements vscode.Disposable {
   private paused = true;
   private disposed = false;
   private manifestChain: Promise<void> = Promise.resolve();
+  private persistChain: Promise<void> = Promise.resolve();
+  private readonly pendingByUri = new Map<string, { uri: vscode.Uri; text: string }>();
   private textObservers = new Map<string, (event: Y.YTextEvent, tx: Y.Transaction) => void>();
 
   constructor(
@@ -133,11 +136,17 @@ export class ProjectWorkspace implements vscode.Disposable {
     }
   }
 
+  async flushPending(): Promise<void> {
+    await DocumentBinding.flush();
+    await this.persistChain;
+  }
+
   dispose(): void {
     if (this.disposed) {
       return;
     }
     this.disposed = true;
+    void this.flushPending();
     for (const [id, observer] of this.textObservers) {
       getFileText(this.ydoc, id)?.unobserve(observer);
     }
@@ -344,19 +353,19 @@ export class ProjectWorkspace implements vscode.Disposable {
         return;
       }
       const entry = uniqueEntriesByPath(this.ydoc).find((item) => item.id === fileId);
-      if (!entry || this.bindings.has(fileId) || this.ignoreLocalFs()) {
+      if (
+        !entry ||
+        this.ignoreLocalFs() ||
+        this.backing === "virtual" ||
+        this.isUnsynced(entry.path)
+      ) {
         return;
       }
-      void this.materializeAction(
-        {
-          type: "write-disk",
-          path: entry.path,
-          fileId: entry.id,
-          sharedLength: getFileText(this.ydoc, entry.id)?.length ?? 0,
-          localLength: 0
-        },
-        false
-      );
+      if (this.bindings.has(fileId)) {
+        return;
+      }
+      const text = getFileText(this.ydoc, entry.id)?.toString() ?? "";
+      void this.persistRemoteBytes(this.uriFor(entry.path), text);
     };
     text.observe(observer);
     this.textObservers.set(fileId, observer);
@@ -414,7 +423,11 @@ export class ProjectWorkspace implements vscode.Disposable {
     if (!binding) {
       binding = new DocumentBinding(document.uri, this.ydoc, ytext, {
         fileId: entry.id,
-        guard: this.editGuard
+        guard: this.editGuard,
+        persist:
+          this.backing === "disk"
+            ? { persist: (uri, text) => this.persistRemoteBytes(uri, text) }
+            : undefined
       });
       this.bindings.set(entry.id, binding);
     }
@@ -438,6 +451,69 @@ export class ProjectWorkspace implements vscode.Disposable {
       getFileText(this.ydoc, entry.id) ?? undefined,
       entry.id
     );
+  }
+
+  private persistRemoteBytes(uri: vscode.Uri, text: string): Promise<void> {
+    const relative = this.relativePath(uri);
+    if (
+      !relative ||
+      this.isUnsynced(relative) ||
+      this.backing !== "disk" ||
+      uri.scheme !== "file"
+    ) {
+      return Promise.resolve();
+    }
+    const key = uri.toString();
+    this.pendingByUri.set(key, { uri, text });
+    this.persistChain = this.persistChain
+      .then(() => this.flushOnePersist(key))
+      .catch((error) => {
+        console.error("[codesync] remote persist failed", error);
+      });
+    return this.persistChain;
+  }
+
+  private async flushOnePersist(key: string): Promise<void> {
+    const pending = this.pendingByUri.get(key);
+    if (!pending) {
+      return;
+    }
+    this.pendingByUri.delete(key);
+    await this.writeRemoteFile(pending.uri, pending.text);
+  }
+
+  private async writeRemoteFile(uri: vscode.Uri, text: string): Promise<void> {
+    const open = this.findOpenDocument(uri);
+    const plan = planRemoteTextPersist({
+      backing: this.backing,
+      scheme: uri.scheme,
+      fileIsOpen: Boolean(open),
+      originIsLocal: false
+    });
+    if (plan === "skip") {
+      return;
+    }
+    this.applyingRemote = true;
+    try {
+      if (plan === "save-open" && open?.isDirty && open.getText() === text) {
+        const saved = await open.save();
+        if (saved) {
+          return;
+        }
+      }
+      await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(uri, ".."));
+      await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(text));
+    } catch {
+      try {
+        await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(text));
+      } catch (retryError) {
+        void vscode.window.showWarningMessage(
+          `CodeSync could not write ${uri.fsPath} after a remote edit. ${retryError instanceof Error ? retryError.message : String(retryError)}`
+        );
+      }
+    } finally {
+      this.applyingRemote = false;
+    }
   }
 
   private ignoreLocalFs(): boolean {

@@ -101,9 +101,11 @@ export {
   formatHydrationTrace,
   missingFileTexts,
   planProjectMaterialize,
+  planRemoteTextPersist,
   projectTextFiles,
   type HydrationAction,
-  type HydrationTrace
+  type HydrationTrace,
+  type RemotePersistPlan
 } from "./projectHydration.js";
 
 export {
@@ -132,6 +134,9 @@ export {
   formatProjectStats,
   formatTreeDiff,
   listVirtualChildren,
+  persistRemoteDelete,
+  persistRemoteMove,
+  persistRemoteTextFile,
   projectStats,
   projectWithinTransferLimits,
   relativeFromVirtualParts,

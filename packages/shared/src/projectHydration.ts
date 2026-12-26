@@ -6,6 +6,7 @@ import {
 import type * as Y from "yjs";
 
 export type HydrationActionType = "write-disk" | "apply-editor" | "create-dir" | "skip";
+export type RemotePersistPlan = "skip" | "write-disk" | "save-open";
 
 export interface HydrationAction {
   type: HydrationActionType;
@@ -109,6 +110,23 @@ export function planProjectMaterialize(
     });
   }
   return actions;
+}
+
+/**
+ * Disk-backed sessions (host, local checkout, existing-folder sync) must
+ * persist accepted remote Yjs text to the real file, even if the editor
+ * tab is open. Virtual workspaces and local-origin typing do not write.
+ */
+export function planRemoteTextPersist(options: {
+  backing: "disk" | "virtual";
+  scheme: string;
+  fileIsOpen: boolean;
+  originIsLocal: boolean;
+}): RemotePersistPlan {
+  if (options.originIsLocal || options.backing !== "disk" || options.scheme !== "file") {
+    return "skip";
+  }
+  return options.fileIsOpen ? "save-open" : "write-disk";
 }
 
 export function formatHydrationTrace(trace: HydrationTrace): string {

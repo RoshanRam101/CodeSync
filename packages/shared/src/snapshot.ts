@@ -421,6 +421,83 @@ export async function writeSnapshotToDisk(
   }
 }
 
+/**
+ * Overwrite one checkout file after an accepted remote Yjs update.
+ * Unlike writeSnapshotToDisk this does not require an empty destination.
+ */
+export async function persistRemoteTextFile(
+  destinationRoot: string,
+  relativePath: string,
+  content: string
+): Promise<WriteSnapshotResult> {
+  const target = safeJoinDestination(destinationRoot, relativePath);
+  if (!target) {
+    return {
+      ok: false,
+      written: [],
+      reason: `Rejected unsafe path ${relativePath}`
+    };
+  }
+  try {
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target, content, { encoding: "utf8" });
+    return { ok: true, written: [relativePath] };
+  } catch (error) {
+    return {
+      ok: false,
+      written: [],
+      reason: error instanceof Error ? error.message : String(error)
+    };
+  }
+}
+
+export async function persistRemoteDelete(
+  destinationRoot: string,
+  relativePath: string
+): Promise<WriteSnapshotResult> {
+  const target = safeJoinDestination(destinationRoot, relativePath);
+  if (!target) {
+    return {
+      ok: false,
+      written: [],
+      reason: `Rejected unsafe path ${relativePath}`
+    };
+  }
+  try {
+    await fs.rm(target, { recursive: true, force: true });
+    return { ok: true, written: [relativePath] };
+  } catch (error) {
+    return {
+      ok: false,
+      written: [],
+      reason: error instanceof Error ? error.message : String(error)
+    };
+  }
+}
+
+export async function persistRemoteMove(
+  destinationRoot: string,
+  fromPath: string,
+  toPath: string
+): Promise<WriteSnapshotResult> {
+  const from = safeJoinDestination(destinationRoot, fromPath);
+  const to = safeJoinDestination(destinationRoot, toPath);
+  if (!from || !to) {
+    return { ok: false, written: [], reason: "Rejected unsafe path" };
+  }
+  try {
+    await fs.mkdir(path.dirname(to), { recursive: true });
+    await fs.rename(from, to);
+    return { ok: true, written: [toPath] };
+  } catch (error) {
+    return {
+      ok: false,
+      written: [],
+      reason: error instanceof Error ? error.message : String(error)
+    };
+  }
+}
+
 export async function removeWrittenPaths(
   destinationRoot: string,
   written: readonly string[]

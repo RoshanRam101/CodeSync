@@ -90,6 +90,7 @@ export class SessionController implements vscode.Disposable {
   private readonly disposables: vscode.Disposable[] = [];
   private readonly protection: ProtectionController;
   private fileSystem: CodeSyncFileSystem | undefined;
+  private shuttingDown: Promise<void> | undefined;
 
   setFileSystem(fileSystem: CodeSyncFileSystem): void {
     this.fileSystem = fileSystem;
@@ -434,16 +435,25 @@ export class SessionController implements vscode.Disposable {
   }
 
   dispose(): void {
-    void this.teardownSession({
+    void this.shutdown();
+  }
+
+  shutdown(): Promise<void> {
+    if (this.shuttingDown) {
+      return this.shuttingDown;
+    }
+    this.shuttingDown = this.teardownSession({
       removeVirtualFolder: false,
       clearResume: false,
       announce: false,
       reason: "Extension host shutting down"
+    }).finally(() => {
+      this.protection.dispose();
+      for (const disposable of this.disposables) {
+        disposable.dispose();
+      }
     });
-    this.protection.dispose();
-    for (const disposable of this.disposables) {
-      disposable.dispose();
-    }
+    return this.shuttingDown;
   }
 
   async enableProtectedEditing(): Promise<void> {
@@ -712,6 +722,11 @@ export class SessionController implements vscode.Disposable {
       this.locksView.reset();
       this.statusBar.reset("Session ended");
       return;
+    }
+    if (current.mode === "project") {
+      await current.project?.flushPending();
+    } else {
+      await DocumentBinding.flush();
     }
     current.presence.dispose();
     current.project?.dispose();
@@ -1013,6 +1028,20 @@ export class SessionController implements vscode.Disposable {
   ): void {
     if (this.session?.provider === session.provider) {
       this.session = undefined;
+    }
+    void this.disposeFailedSession(session, sessionId, serverUrl, error);
+  }
+
+  private async disposeFailedSession(
+    session: ActiveSession,
+    sessionId: string,
+    serverUrl: string,
+    error: unknown
+  ): Promise<void> {
+    if (session.mode === "project") {
+      await session.project?.flushPending();
+    } else {
+      await DocumentBinding.flush();
     }
     session.presence.dispose();
     session.project?.dispose();

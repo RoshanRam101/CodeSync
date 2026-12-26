@@ -12,6 +12,7 @@ import {
   missingFileTexts,
   planProjectMaterialize,
   planRemoteTextPersist,
+  planRestoredDiskHydration,
   projectTextFiles
 } from "./projectHydration.js";
 
@@ -150,5 +151,40 @@ describe("planRemoteTextPersist", () => {
         originIsLocal: false
       })
     ).toBe("skip");
+  });
+});
+
+describe("planRestoredDiskHydration", () => {
+  it("does not rewrite files that already exist on the checkout", () => {
+    const doc = new Y.Doc();
+    importLocalTree(doc, [
+      { path: "src", kind: "dir" },
+      { path: "src/main.ts", kind: "file", content: "website main" },
+      { path: "src/new.ts", kind: "file", content: "created after join" },
+      { path: "README.md", kind: "file", content: "# Website" }
+    ]);
+    const actions = planRestoredDiskHydration(
+      doc,
+      new Set(["src", "src/main.ts", "README.md"])
+    );
+    expect(actions.find((item) => item.path === "src/main.ts")?.type).toBe("skip");
+    expect(actions.find((item) => item.path === "README.md")?.type).toBe("skip");
+    expect(actions.find((item) => item.path === "src")?.type).toBe("skip");
+    expect(actions.find((item) => item.path === "src/new.ts")?.type).toBe(
+      "write-disk"
+    );
+  });
+
+  it("skips keep-local unsynced paths during restore", () => {
+    const doc = new Y.Doc();
+    importLocalTree(doc, [
+      { path: "src/main.ts", kind: "file", content: "shared" }
+    ]);
+    const actions = planRestoredDiskHydration(
+      doc,
+      new Set(),
+      new Set(["src/main.ts"])
+    );
+    expect(actions.find((item) => item.path === "src/main.ts")?.type).toBe("skip");
   });
 });

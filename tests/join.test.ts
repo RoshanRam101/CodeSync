@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   LOCAL_ORIGIN,
   VIRTUAL_RESUME_KEY,
@@ -14,15 +14,20 @@ import {
   deleteEntry,
   destinationIsEmpty,
   findEntryByPath,
+  findResumeWorkspaceFolder,
   getFileText,
   importLocalTree,
+  listCollaborators,
   listVirtualChildren,
+  parseProjectResume,
   parseVirtualResume,
   persistRemoteDelete,
   persistRemoteMove,
   persistRemoteTextFile,
   planRemoteTextPersist,
+  planRestoredDiskHydration,
   projectStats,
+  publishLocalAwareness,
   renameEntry,
   sharedTextMap,
   uniqueEntriesByPath,
@@ -660,6 +665,151 @@ describe("safe project joining", () => {
     );
     expect(await fs.readFile(path.join(exportDir, "src/main.ts"), "utf8")).toBe(
       "website main"
+    );
+  });
+
+  it("restores a Create Local Copy session after a simulated workspace reload", async () => {
+    const server = await start();
+    const calculator = await tempDir();
+    await fs.mkdir(path.join(calculator, "src"), { recursive: true });
+    await fs.writeFile(path.join(calculator, "src/main.ts"), "calculator");
+    const checkout = await tempDir();
+    const room = roomName("checkout-reload");
+    const { alice, bob } = await seedWebsite(server, room);
+    expect((await writeSnapshotToDisk(checkout, checkoutEntries(bob.ydoc))).ok).toBe(
+      true
+    );
+    await fs.writeFile(path.join(checkout, "src/main.ts"), "bob-local-edit");
+
+    const resumePayload = {
+      sessionId: room,
+      serverUrl: server.url.replace(/^http/, "ws"),
+      displayName: "Bob",
+      joinMode: "checkout" as const,
+      rootUri: pathToFileURL(checkout).href
+    };
+    const resume = parseProjectResume(resumePayload);
+    expect(resume?.joinMode).toBe("checkout");
+    expect(resume?.sessionId).toBe(room);
+
+    const folders = [
+      { scheme: "file", authority: "", uri: pathToFileURL(calculator).href },
+      { scheme: "file", authority: "", uri: pathToFileURL(checkout).href }
+    ];
+    expect(findResumeWorkspaceFolder(folders, resume!)?.uri).toBe(
+      pathToFileURL(checkout).href
+    );
+    expect(
+      findResumeWorkspaceFolder(
+        [{ scheme: "file", authority: "", uri: pathToFileURL(calculator).href }],
+        resume!
+      )
+    ).toBeUndefined();
+
+    bob.destroy();
+    const bobIndex = clients.indexOf(bob);
+    if (bobIndex >= 0) {
+      clients.splice(bobIndex, 1);
+    }
+
+    const existing = await collectLocalTextMap(checkout);
+    const reconnected = track(connectClient(server.url, room));
+    await waitForSync(reconnected.provider);
+    await waitFor(() => Boolean(findEntryByPath(reconnected.ydoc, "src/main.ts")));
+    const restore = planRestoredDiskHydration(
+      reconnected.ydoc,
+      new Set(["src", "src/main.ts", "README.md"])
+    );
+    expect(restore.find((item) => item.path === "src/main.ts")?.type).toBe("skip");
+    expect(restore.find((item) => item.path === "README.md")?.type).toBe("skip");
+    expect(existing.get("src/main.ts")).toBe("bob-local-edit");
+    expect(await fs.readFile(path.join(checkout, "src/main.ts"), "utf8")).toBe(
+      "bob-local-edit"
+    );
+    expect(await fs.readFile(path.join(calculator, "src/main.ts"), "utf8")).toBe(
+      "calculator"
+    );
+
+    publishLocalAwareness(
+      reconnected.provider.awareness,
+      "Bob",
+      "#3b82f6",
+      null,
+      findEntryByPath(reconnected.ydoc, "src/main.ts")?.id
+    );
+    publishLocalAwareness(alice.provider.awareness, "Roshan", "#ef4444", null);
+    await waitFor(() =>
+      listCollaborators(alice.provider.awareness.getStates(), alice.ydoc, {
+        excludeClientId: alice.provider.awareness.clientID
+      }).some((item) => item.user.name === "Bob")
+    );
+    expect(resume?.sessionId).toBe(room);
+
+    const fileId = findEntryByPath(alice.ydoc, "src/main.ts")?.id ?? "";
+    getFileText(alice.ydoc, fileId)?.insert(0, "remote-");
+    await waitFor(() =>
+      getFileText(reconnected.ydoc, fileId)?.toString()?.startsWith("remote-")
+    );
+    expect(
+      (
+        await persistRemoteTextFile(
+          checkout,
+          "src/main.ts",
+          getFileText(reconnected.ydoc, fileId)?.toString() ?? ""
+        )
+      ).ok
+    ).toBe(true);
+    expect(await fs.readFile(path.join(checkout, "src/main.ts"), "utf8")).toContain(
+      "remote-"
+    );
+
+    getFileText(reconnected.ydoc, fileId)?.insert(
+      getFileText(reconnected.ydoc, fileId)?.length ?? 0,
+      "-from-bob"
+    );
+    await waitFor(() =>
+      getFileText(alice.ydoc, fileId)?.toString()?.endsWith("-from-bob") === true
+    );
+
+    const afterLeave = parseProjectResume(undefined);
+    expect(afterLeave).toBeNull();
+    const rejoined = parseProjectResume({
+      ...resumePayload,
+      displayName: "Bob"
+    });
+    expect(rejoined?.sessionId).toBe(room);
+    expect(VIRTUAL_RESUME_KEY).toBe("codesync.virtualResume");
+  });
+
+  it("restores Sync Existing Folder metadata and keep-local paths", async () => {
+    const dest = await tempDir();
+    await fs.mkdir(path.join(dest, "src"));
+    await fs.writeFile(path.join(dest, "src/main.ts"), "calculator");
+    const resume = parseProjectResume({
+      sessionId: "cs-aabbccdd",
+      serverUrl: "ws://127.0.0.1:1234",
+      displayName: "Bob",
+      joinMode: "sync-folder",
+      rootUri: pathToFileURL(dest).href,
+      unsyncedPaths: ["src/main.ts"]
+    });
+    expect(resume?.joinMode).toBe("sync-folder");
+    const folders = [
+      { scheme: "file", authority: "", uri: pathToFileURL(dest).href }
+    ];
+    expect(findResumeWorkspaceFolder(folders, resume!)?.uri).toBe(
+      pathToFileURL(dest).href
+    );
+    const doc = (await seedWebsite(await start(), roomName("sync-resume"))).bob
+      .ydoc;
+    const actions = planRestoredDiskHydration(
+      doc,
+      new Set(["src", "src/main.ts"]),
+      new Set(resume?.unsyncedPaths ?? [])
+    );
+    expect(actions.find((item) => item.path === "src/main.ts")?.type).toBe("skip");
+    expect(await fs.readFile(path.join(dest, "src/main.ts"), "utf8")).toBe(
+      "calculator"
     );
   });
 });

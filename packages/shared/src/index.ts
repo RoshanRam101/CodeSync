@@ -102,6 +102,7 @@ export {
   missingFileTexts,
   planProjectMaterialize,
   planRemoteTextPersist,
+  planRestoredDiskHydration,
   projectTextFiles,
   type HydrationAction,
   type HydrationTrace,
@@ -157,12 +158,17 @@ export {
 } from "./snapshot.js";
 
 export {
+  PROJECT_RESUME_KEY,
   VIRTUAL_RESUME_KEY,
   VirtualProjectStore,
   authoritiesMatch,
   decodeVirtualAuthority,
+  findResumeWorkspaceFolder,
   findVirtualFolderAuthority,
+  parseProjectResume,
   parseVirtualResume,
+  type ProjectResumeState,
+  type ResumeJoinMode,
   type VirtualResumeState,
   type VirtualResolve
 } from "./virtualStore.js";

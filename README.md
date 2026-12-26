@@ -850,7 +850,7 @@ The provider implements `stat`, `readDirectory`, `readFile`, `writeFile`, `creat
 
 The Yjs room still synchronizes the whole document on join. Virtual mode avoids **disk** materialization; it is not byte-range lazy loading of the CRDT. File contents are read from Y.Text when a virtual file is opened.
 
-Adding `codesync://` to a single-folder window turns it into a multi-root workspace and **reloads the extension**. CodeSync persists non-secret join metadata (`sessionId`, `serverUrl`, `displayName`) in extension `globalState`, registers the filesystem provider on `onFileSystem:codesync` before other activation work, and reconnects the Y.Doc after reload. While reconnecting, the virtual root stats as an empty directory instead of failing with “No CodeSync virtual workspace is connected.” Leave clears that metadata and removes the virtual folder. Extension shutdown does **not** remove the folder, so reload can restore it.
+Adding a `codesync://` folder **or** a Create Local Copy / Sync Existing Folder `file://` root to a single-folder window turns it into a multi-root workspace and **reloads the extension**. Before that folder add, CodeSync persists non-secret join metadata (`sessionId`, `serverUrl`, `displayName`, `joinMode`, checkout `rootUri`, keep-local paths) in extension `globalState`. After reactivation it reconnects the Y.Doc, rebinds the recorded folder (not Bob’s unrelated project), and resumes awareness, locks, and automatic disk persist. Checkout restore does **not** re-download over files already on disk. Virtual reconnect still stats the root as an empty directory until Yjs binds. Leave clears resume metadata. Extension shutdown does **not** clear it, so reload can restore the session. Leave removes the virtual folder but keeps a local checkout folder on disk.
 
 ### Transfer limits
 
@@ -869,7 +869,7 @@ Do **not** treat these steps as already passed. Confirm them yourself.
 7. B: **Leave Project Collaboration**. Calculator is still unchanged.
 8. B rejoins virtually. Shared edits are present. Calculator is still unchanged.
 9. **Export Shared Project** to a new empty folder. Contents match the shared snapshot. Calculator is unchanged. Editing the export does not update Roshan.
-10. **Join** again → **Create Local Copy** into another empty folder. Edits there live-sync with Roshan. Calculator is unchanged. Open the checkout in a **separate** regular VS Code window. Roshan edits `src/main.ts`. Bob’s CodeSync editor updates, and the separate window’s on-disk file updates **without** Bob pressing Cmd+S. Repeat for **Sync Existing Folder**. **Open Virtual Workspace** must still leave Calculator (and any other local folder) untouched. **Export Shared Project** remains a static snapshot.
+10. **Join** again → **Create Local Copy** into another empty folder. VS Code may reload into a multi-root window (`workspace-b` + `CodeSync copy`). After it settles, Collaborators must show Bob as connected (not “No active session”), **Copy Project Session ID** must succeed, and edits live-sync with Roshan. Calculator is unchanged. Open the checkout in a **separate** regular VS Code window. Roshan edits `src/main.ts`. Bob’s CodeSync editor updates, and the separate window’s on-disk file updates **without** Bob pressing Cmd+S. Repeat for **Sync Existing Folder**. **Open Virtual Workspace** must still leave Calculator (and any other local folder) untouched. **Export Shared Project** remains a static snapshot. **Leave** then **Join** again must work.
 11. Protected editing: lock a virtual file; the other user cannot edit/rename/delete it.
 12. Cancel a join after entering the ID: no disk writes.
 13. Sync Existing Folder against a folder that already has files: keep-local leaves those bytes in place and does not publish them.
@@ -897,6 +897,8 @@ Do **not** treat these steps as already passed. Confirm them yourself.
 - Checkout and export require an empty destination. Occupied folders must use Sync Existing Folder (with review) or a different path.
 - Keep-local conflict files are excluded from the session until the user later uses the shared version. They are not silently published.
 - Adding a `codesync://` folder uses a multi-root workspace. Leave removes that virtual folder and does not delete other roots.
+- Create Local Copy and Sync Existing Folder also add a workspace folder and can reload the extension. Resume metadata reconnects that recorded folder. Restore does not rewrite files already on disk. Unsynced local disk bytes that never entered Yjs can still be overwritten later by an accepted remote persist.
+- There is no `@vscode/test-electron` extension-host suite; reload is covered by persist/restore unit and PostgreSQL join tests.
 - The development server has no authentication. Do not expose it or PostgreSQL on a public network. Compose binds Postgres to localhost:5432 for local use only.
 - Protected editing is coordination among connected clients, not authenticated access control. Anyone in the session can enable or disable it.
 - Display names are not lock identities. Owner ids are per connection; reconnecting creates a new id and does not keep previous locks.

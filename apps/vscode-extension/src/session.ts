@@ -11,20 +11,21 @@ import {
   destinationIsEmpty,
   findEntryById,
   findEntryByPath,
+  findResumeWorkspaceFolder,
   findVirtualFolderAuthority,
   formatProjectStats,
   generateSessionId,
   getFileText,
   isValidSessionId,
   normalizeSessionId,
-  parseVirtualResume,
+  parseProjectResume,
   projectStats,
   projectWithinTransferLimits,
   roomNameForSession,
   sessionKind,
   writeSnapshotToDisk,
   YTEXT_FIELD,
-  type VirtualResumeState
+  type ProjectResumeState
 } from "@codesync/shared";
 import * as vscode from "vscode";
 import WebSocket from "ws";
@@ -80,6 +81,7 @@ interface ProjectSession extends BaseSession {
   project?: ProjectWorkspace;
   backing: "disk" | "virtual";
   virtualFolder?: vscode.Uri;
+  checkoutFolder?: vscode.Uri;
   unsyncedPaths?: ReadonlySet<string>;
 }
 
@@ -97,52 +99,103 @@ export class SessionController implements vscode.Disposable {
   }
 
   /**
-   * After a multi-root reload, the in-memory session is gone but the
-   * codesync:// folder remains. Reconnect from persisted metadata.
-   * Does not write the joiner's local disk.
+   * After a multi-root reload, the in-memory session is gone. Virtual
+   * codesync:// folders and local checkout/sync-folder roots are restored
+   * from persisted non-secret metadata. Checkout restore does not
+   * re-download over existing files.
    */
-  async restoreVirtualIfNeeded(): Promise<void> {
-    const folders = (vscode.workspace.workspaceFolders ?? []).map((folder) => ({
-      scheme: folder.uri.scheme,
-      authority: folder.uri.authority
-    }));
-    const folderId = findVirtualFolderAuthority(folders);
-    if (!folderId) {
+  async restoreProjectIfNeeded(): Promise<void> {
+    if (this.session) {
       return;
     }
-    this.fileSystem?.markPending(folderId);
-    const resume = parseVirtualResume(
+    const folders = (vscode.workspace.workspaceFolders ?? []).map((folder) => ({
+      scheme: folder.uri.scheme,
+      authority: folder.uri.authority,
+      uri: folder.uri.toString()
+    }));
+    const resume = parseProjectResume(
       this.context.globalState.get(VIRTUAL_RESUME_KEY)
     );
-    if (!resume || resume.sessionId !== folderId) {
+    const virtualId = findVirtualFolderAuthority(folders);
+
+    if (!resume) {
+      if (!virtualId) {
+        return;
+      }
+      this.fileSystem?.markPending(virtualId);
       this.statusBar.setState({
         status: "error",
-        sessionId: folderId,
+        sessionId: virtualId,
         message:
           "Virtual folder is disconnected. Join the project session again. Local files were not modified."
       });
       void vscode.window.showWarningMessage(
-        `CodeSync found a virtual folder for ${folderId} but has no reconnect metadata. Use Join Project Collaboration with that session ID. Your other local folders were not modified.`
+        `CodeSync found a virtual folder for ${virtualId} but has no reconnect metadata. Use Join Project Collaboration with that session ID. Your other local folders were not modified.`
       );
       return;
     }
+
+    const matched = findResumeWorkspaceFolder(folders, resume);
+    if (!matched) {
+      console.info(
+        `[codesync] resume ${resume.joinMode} ${resume.sessionId} has no matching workspace folder`
+      );
+      this.statusBar.setState({
+        status: "error",
+        sessionId: resume.sessionId,
+        message:
+          "CodeSync session metadata is present but the checkout folder is not in this workspace. Join again."
+      });
+      void vscode.window.showWarningMessage(
+        `CodeSync could not restore session ${resume.sessionId}. The recorded folder is not open in this workspace. Use Join Project Collaboration. Other local folders were not modified.`
+      );
+      return;
+    }
+
+    console.info(
+      `[codesync] restoring ${resume.joinMode} session ${resume.sessionId} at ${matched.uri}`
+    );
     this.statusBar.setState({
       status: "connecting",
       sessionId: resume.sessionId,
-      message: `Reconnecting virtual workspace ${resume.sessionId}`
+      message: `Reconnecting ${resume.joinMode} session ${resume.sessionId}`
     });
+
+    if (resume.joinMode === "virtual") {
+      this.fileSystem?.markPending(resume.sessionId);
+      await this.connectProject({
+        sessionId: resume.sessionId,
+        displayName: resume.displayName,
+        seed: false,
+        backing: "virtual",
+        serverUrl: resume.serverUrl
+      });
+      const current = this.session;
+      if (!current || current.mode !== "project") {
+        return;
+      }
+      await this.attachVirtualWorkspace(current, { restored: true });
+      return;
+    }
+
+    const root = vscode.workspace.workspaceFolders?.find(
+      (folder) => folder.uri.toString() === matched.uri
+    );
+    if (!root) {
+      return;
+    }
     await this.connectProject({
       sessionId: resume.sessionId,
       displayName: resume.displayName,
       seed: false,
-      backing: "virtual",
+      backing: "disk",
       serverUrl: resume.serverUrl
     });
     const current = this.session;
     if (!current || current.mode !== "project") {
       return;
     }
-    await this.attachVirtualWorkspace(current, { restored: true });
+    await this.attachRestoredDisk(current, root.uri, resume);
   }
 
   constructor(
@@ -417,6 +470,7 @@ export class SessionController implements vscode.Disposable {
 
   async leaveProject(): Promise<void> {
     if (!this.session || this.session.mode !== "project") {
+      await this.clearProjectResume();
       await vscode.window.showInformationMessage(
         "No active CodeSync project session."
       );
@@ -537,10 +591,13 @@ export class SessionController implements vscode.Disposable {
       );
       return;
     }
-    await this.persistVirtualResume({
+    const rootPreview = fs.rootUri(session.sessionId);
+    await this.persistProjectResume({
       sessionId: session.sessionId,
       serverUrl: session.serverUrl,
-      displayName: session.displayName
+      displayName: session.displayName,
+      joinMode: "virtual",
+      rootUri: rootPreview?.toString() ?? `${CODESYNC_URI_SCHEME}://${session.sessionId}/`
     });
     fs.markPending(session.sessionId);
     fs.bind({
@@ -623,8 +680,19 @@ export class SessionController implements vscode.Disposable {
       await this.leave("Checkout failed");
       return;
     }
-    this.addWorkspaceFolder(dest, `CodeSync copy`);
     session.backing = "disk";
+    session.checkoutFolder = dest;
+    await this.persistProjectResume({
+      sessionId: session.sessionId,
+      serverUrl: session.serverUrl,
+      displayName: session.displayName,
+      joinMode: "checkout",
+      rootUri: dest.toString()
+    });
+    this.addWorkspaceFolder(dest, `CodeSync copy`);
+    if (!this.session || this.session.provider !== session.provider) {
+      return;
+    }
     const project = new ProjectWorkspace(
       dest,
       session.ydoc,
@@ -682,6 +750,19 @@ export class SessionController implements vscode.Disposable {
     const unsynced = new Set(plan.skip);
     session.backing = "disk";
     session.unsyncedPaths = unsynced;
+    session.checkoutFolder = dest;
+    await this.persistProjectResume({
+      sessionId: session.sessionId,
+      serverUrl: session.serverUrl,
+      displayName: session.displayName,
+      joinMode: "sync-folder",
+      rootUri: dest.toString(),
+      unsyncedPaths: [...unsynced]
+    });
+    this.addWorkspaceFolder(dest, dest.path.split("/").pop() || "CodeSync folder");
+    if (!this.session || this.session.provider !== session.provider) {
+      return;
+    }
     const project = new ProjectWorkspace(
       dest,
       session.ydoc,
@@ -705,6 +786,35 @@ export class SessionController implements vscode.Disposable {
     );
   }
 
+  private async attachRestoredDisk(
+    session: ProjectSession,
+    root: vscode.Uri,
+    resume: ProjectResumeState
+  ): Promise<void> {
+    const unsynced = new Set(resume.unsyncedPaths ?? []);
+    session.backing = "disk";
+    session.checkoutFolder = root;
+    session.unsyncedPaths = unsynced;
+    const project = new ProjectWorkspace(
+      root,
+      session.ydoc,
+      session.presence,
+      getExcludePatterns(),
+      "joiner",
+      this.protection,
+      this.protection,
+      "disk",
+      unsynced
+    );
+    session.project = project;
+    await project.materializeFromShared({ preserveExistingDisk: true });
+    this.markConnected(session, session.serverUrl);
+    vscode.window.setStatusBarMessage(
+      `CodeSync: Restored ${resume.joinMode} session ${session.sessionId}`,
+      4_000
+    );
+  }
+
   private async teardownSession(options: {
     removeVirtualFolder: boolean;
     clearResume: boolean;
@@ -715,7 +825,7 @@ export class SessionController implements vscode.Disposable {
     this.session = undefined;
     if (!current) {
       if (options.clearResume) {
-        await this.clearVirtualResume();
+        await this.clearProjectResume();
         this.fileSystem?.clear();
       }
       this.collaboratorsView.reset();
@@ -733,7 +843,7 @@ export class SessionController implements vscode.Disposable {
     current.binding?.dispose();
     this.protection.detach();
     if (options.clearResume) {
-      await this.clearVirtualResume();
+      await this.clearProjectResume();
       this.fileSystem?.clear();
     } else {
       this.fileSystem?.unbind();
@@ -756,11 +866,14 @@ export class SessionController implements vscode.Disposable {
     }
   }
 
-  private async persistVirtualResume(state: VirtualResumeState): Promise<void> {
+  private async persistProjectResume(state: ProjectResumeState): Promise<void> {
+    console.info(
+      `[codesync] persist-resume ${state.joinMode} ${state.sessionId} ${state.rootUri}`
+    );
     await this.context.globalState.update(VIRTUAL_RESUME_KEY, state);
   }
 
-  private async clearVirtualResume(): Promise<void> {
+  private async clearProjectResume(): Promise<void> {
     await this.context.globalState.update(VIRTUAL_RESUME_KEY, undefined);
   }
 
@@ -768,16 +881,29 @@ export class SessionController implements vscode.Disposable {
     event: vscode.WorkspaceFoldersChangeEvent
   ): void {
     const current = this.session;
-    if (!current || current.mode !== "project" || current.backing !== "virtual") {
+    if (!current || current.mode !== "project") {
+      return;
+    }
+    if (current.backing === "virtual") {
+      const removed = event.removed.some(
+        (folder) =>
+          folder.uri.scheme === CODESYNC_URI_SCHEME &&
+          folder.uri.authority === current.sessionId
+      );
+      if (removed) {
+        void this.leave("Virtual folder removed");
+      }
+      return;
+    }
+    const checkout = current.checkoutFolder;
+    if (!checkout) {
       return;
     }
     const removed = event.removed.some(
-      (folder) =>
-        folder.uri.scheme === CODESYNC_URI_SCHEME &&
-        folder.uri.authority === current.sessionId
+      (folder) => folder.uri.toString() === checkout.toString()
     );
     if (removed) {
-      void this.leave("Virtual folder removed");
+      void this.leave("Checkout folder removed");
     }
   }
 
@@ -787,6 +913,9 @@ export class SessionController implements vscode.Disposable {
     if (exists) {
       return;
     }
+    console.info(
+      `[codesync] add-workspace-folder ${uri.toString()} (single-folder to multi-root reloads the extension host)`
+    );
     vscode.workspace.updateWorkspaceFolders(folders.length, 0, { uri, name });
   }
 

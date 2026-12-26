@@ -12,11 +12,21 @@ import {
 } from "./project.js";
 
 export const VIRTUAL_RESUME_KEY = "codesync.virtualResume";
+/** Same globalState key; payload now covers virtual, checkout, and sync-folder. */
+export const PROJECT_RESUME_KEY = VIRTUAL_RESUME_KEY;
+
+export type ResumeJoinMode = "virtual" | "checkout" | "sync-folder";
 
 export interface VirtualResumeState {
   sessionId: string;
   serverUrl: string;
   displayName: string;
+}
+
+export interface ProjectResumeState extends VirtualResumeState {
+  joinMode: ResumeJoinMode;
+  rootUri: string;
+  unsyncedPaths?: string[];
 }
 
 export type VirtualResolve =
@@ -160,6 +170,68 @@ export function decodeVirtualAuthority(authority: string): string | null {
 
 export function authoritiesMatch(left: string, right: string): boolean {
   return left === right || left.toLowerCase() === right.toLowerCase();
+}
+
+export function parseProjectResume(value: unknown): ProjectResumeState | null {
+  const base = parseVirtualResume(value);
+  if (!base) {
+    return null;
+  }
+  const record = value as {
+    joinMode?: unknown;
+    rootUri?: unknown;
+    unsyncedPaths?: unknown;
+  };
+  const joinMode: ResumeJoinMode =
+    record.joinMode === "checkout" ||
+    record.joinMode === "sync-folder" ||
+    record.joinMode === "virtual"
+      ? record.joinMode
+      : "virtual";
+  if (joinMode === "virtual") {
+    return {
+      ...base,
+      joinMode,
+      rootUri:
+        typeof record.rootUri === "string" && record.rootUri.length > 0
+          ? record.rootUri
+          : `${CODESYNC_URI_SCHEME}://${base.sessionId}/`
+    };
+  }
+  if (typeof record.rootUri !== "string" || !record.rootUri.startsWith("file:")) {
+    return null;
+  }
+  const unsyncedPaths = Array.isArray(record.unsyncedPaths)
+    ? record.unsyncedPaths.filter((item): item is string => typeof item === "string")
+    : undefined;
+  return {
+    ...base,
+    joinMode,
+    rootUri: record.rootUri,
+    unsyncedPaths
+  };
+}
+
+export function findResumeWorkspaceFolder(
+  folders: readonly { scheme: string; authority: string; uri: string }[],
+  resume: ProjectResumeState
+): { scheme: string; uri: string } | undefined {
+  if (resume.joinMode === "virtual") {
+    const id = findVirtualFolderAuthority(folders);
+    if (!id || id !== resume.sessionId) {
+      return undefined;
+    }
+    return folders.find((folder) => folder.scheme === CODESYNC_URI_SCHEME);
+  }
+  const wanted = stripTrailingSlash(resume.rootUri);
+  return folders.find(
+    (folder) =>
+      folder.scheme === "file" && stripTrailingSlash(folder.uri) === wanted
+  );
+}
+
+function stripTrailingSlash(uri: string): string {
+  return uri.replace(/\/+$/, "");
 }
 
 export function parseVirtualResume(value: unknown): VirtualResumeState | null {

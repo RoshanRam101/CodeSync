@@ -16,6 +16,7 @@ import {
   normalizeRelativePath,
   planProjectMaterialize,
   planRemoteTextPersist,
+  planRestoredDiskHydration,
   relativeFromAbsolute,
   renameEntry,
   uniqueEntriesByPath,
@@ -38,6 +39,7 @@ export class ProjectWorkspace implements vscode.Disposable {
   /** Ignore FS and manifest side effects until the first full hydrate finishes. */
   private paused = true;
   private disposed = false;
+  private preserveExistingDisk = false;
   private manifestChain: Promise<void> = Promise.resolve();
   private persistChain: Promise<void> = Promise.resolve();
   private readonly pendingByUri = new Map<string, { uri: vscode.Uri; text: string }>();
@@ -100,7 +102,9 @@ export class ProjectWorkspace implements vscode.Disposable {
       .length;
   }
 
-  async materializeFromShared(): Promise<void> {
+  async materializeFromShared(options?: {
+    preserveExistingDisk?: boolean;
+  }): Promise<void> {
     const deadline = Date.now() + 2_000;
     while (missingFileTexts(this.ydoc).length > 0 && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 25));
@@ -114,10 +118,56 @@ export class ProjectWorkspace implements vscode.Disposable {
     }
     if (this.backing === "virtual") {
       await this.hydrateVirtual();
+    } else if (options?.preserveExistingDisk) {
+      await this.hydratePreservingDisk();
     } else {
       await this.hydrateAll("joiner-materialize");
     }
     this.syncActiveEditor(vscode.window.activeTextEditor);
+  }
+
+  /**
+   * Rebind an existing checkout after extension reload. Do not rewrite
+   * files already on disk (those may contain unsaved-to-Yjs local edits).
+   */
+  private async hydratePreservingDisk(): Promise<void> {
+    this.paused = true;
+    this.applyingRemote = true;
+    this.preserveExistingDisk = true;
+    trace({ event: "hydrate-start:restore-disk" });
+    try {
+      const existing = await this.listExistingRelativePaths();
+      const actions = planRestoredDiskHydration(
+        this.ydoc,
+        existing,
+        this.unsyncedPaths
+      );
+      for (const action of actions) {
+        await this.materializeAction(action, false);
+      }
+      this.remember(
+        uniqueEntriesByPath(this.ydoc).filter((entry) => !this.isUnsynced(entry.path))
+      );
+      this.observeAllTexts();
+      await this.bindOpenDocuments({ preserveLocal: true });
+    } finally {
+      this.paused = false;
+      this.applyingRemote = false;
+      trace({ event: "hydrate-end:restore-disk" });
+    }
+  }
+
+  private async listExistingRelativePaths(): Promise<Set<string>> {
+    const seeds = await collectWorkspaceSeeds(this.root, this.exclusions);
+    const paths = new Set<string>();
+    for (const seed of seeds) {
+      paths.add(seed.path);
+      const parts = seed.path.split("/");
+      for (let i = 1; i < parts.length; i += 1) {
+        paths.add(parts.slice(0, i).join("/"));
+      }
+    }
+    return paths;
   }
 
   /** Bind editors to Yjs without writing the joiner's local disk. */
@@ -381,13 +431,18 @@ export class ProjectWorkspace implements vscode.Disposable {
     );
   }
 
-  private async bindOpenDocuments(): Promise<void> {
+  private async bindOpenDocuments(options?: {
+    preserveLocal?: boolean;
+  }): Promise<void> {
     for (const document of vscode.workspace.textDocuments) {
-      await this.bindIfShared(document);
+      await this.bindIfShared(document, options);
     }
   }
 
-  private async bindIfShared(document: vscode.TextDocument): Promise<void> {
+  private async bindIfShared(
+    document: vscode.TextDocument,
+    options?: { preserveLocal?: boolean }
+  ): Promise<void> {
     const relative = this.relativePath(document.uri);
     if (!relative) {
       return;
@@ -431,7 +486,10 @@ export class ProjectWorkspace implements vscode.Disposable {
       });
       this.bindings.set(entry.id, binding);
     }
-    await binding.afterInitialSync({ role: this.role });
+    await binding.afterInitialSync({
+      role: this.role,
+      preserveLocal: options?.preserveLocal || this.preserveExistingDisk
+    });
   }
 
   private syncActiveEditor(editor: vscode.TextEditor | undefined): void {

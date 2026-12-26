@@ -27,7 +27,7 @@ export function activate(context: vscode.ExtensionContext): void {
     locksView
   );
   sessions.setFileSystem(virtualFs);
-  void sessions.restoreVirtualIfNeeded();
+  void sessions.restoreProjectIfNeeded();
 
   context.subscriptions.push(
     statusBar,

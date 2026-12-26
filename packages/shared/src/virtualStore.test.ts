@@ -4,8 +4,12 @@ import { importLocalTree, uniqueEntriesByPath } from "./project.js";
 import { listVirtualChildren } from "./snapshot.js";
 import {
   VirtualProjectStore,
+  findResumeWorkspaceFolder,
   findVirtualFolderAuthority,
-  parseVirtualResume
+  parseProjectResume,
+  parseVirtualResume,
+  PROJECT_RESUME_KEY,
+  VIRTUAL_RESUME_KEY
 } from "./virtualStore.js";
 
 function websiteDoc(): Y.Doc {
@@ -110,6 +114,75 @@ describe("virtual resume metadata", () => {
         { scheme: "codesync", authority: "cs-47b8e000" }
       ])
     ).toBe("cs-47b8e000");
+  });
+
+  it("parses checkout and sync-folder resume without treating them as virtual", () => {
+    const checkout = parseProjectResume({
+      sessionId: "cs-deadbeef",
+      serverUrl: "ws://127.0.0.1:1234",
+      displayName: "Bob",
+      joinMode: "checkout",
+      rootUri: "file:///tmp/CodeSync-CheckOut-Test"
+    });
+    expect(checkout?.joinMode).toBe("checkout");
+    expect(checkout?.rootUri).toBe("file:///tmp/CodeSync-CheckOut-Test");
+    expect(
+      parseProjectResume({
+        sessionId: "cs-deadbeef",
+        serverUrl: "ws://127.0.0.1:1234",
+        displayName: "Bob",
+        joinMode: "checkout",
+        rootUri: "codesync://cs-deadbeef/"
+      })
+    ).toBeNull();
+    const sync = parseProjectResume({
+      sessionId: "cs-deadbeef",
+      serverUrl: "ws://127.0.0.1:1234",
+      displayName: "Bob",
+      joinMode: "sync-folder",
+      rootUri: "file:///tmp/existing",
+      unsyncedPaths: ["src/main.ts"]
+    });
+    expect(sync?.joinMode).toBe("sync-folder");
+    expect(sync?.unsyncedPaths).toEqual(["src/main.ts"]);
+    expect(parseProjectResume({
+      sessionId: "cs-deadbeef",
+      serverUrl: "ws://127.0.0.1:1234",
+      displayName: "Bob"
+    })?.joinMode).toBe("virtual");
+    expect(PROJECT_RESUME_KEY).toBe(VIRTUAL_RESUME_KEY);
+  });
+
+  it("matches the recorded checkout folder and not an unrelated workspace root", () => {
+    const resume = parseProjectResume({
+      sessionId: "cs-deadbeef",
+      serverUrl: "ws://127.0.0.1:1234",
+      displayName: "Bob",
+      joinMode: "checkout",
+      rootUri: "file:///tmp/CodeSync-copy"
+    });
+    expect(resume).not.toBeNull();
+    const folders = [
+      {
+        scheme: "file",
+        authority: "",
+        uri: "file:///tmp/workspace-b"
+      },
+      {
+        scheme: "file",
+        authority: "",
+        uri: "file:///tmp/CodeSync-copy"
+      }
+    ];
+    expect(findResumeWorkspaceFolder(folders, resume!)?.uri).toBe(
+      "file:///tmp/CodeSync-copy"
+    );
+    expect(
+      findResumeWorkspaceFolder(
+        [{ scheme: "file", authority: "", uri: "file:///tmp/workspace-b" }],
+        resume!
+      )
+    ).toBeUndefined();
   });
 });
 

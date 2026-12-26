@@ -113,6 +113,62 @@ export function planProjectMaterialize(
 }
 
 /**
+ * After a multi-root reload, bind the existing checkout without rewriting
+ * files that are already on disk. Missing shared paths are created.
+ */
+export function planRestoredDiskHydration(
+  ydoc: Y.Doc,
+  existingPaths: ReadonlySet<string>,
+  unsyncedPaths: ReadonlySet<string> = new Set()
+): HydrationAction[] {
+  const actions: HydrationAction[] = [];
+  const ordered = [...uniqueEntriesByPath(ydoc)].sort(
+    (a, b) => a.path.split("/").length - b.path.split("/").length || a.path.localeCompare(b.path)
+  );
+  for (const entry of ordered) {
+    if (unsyncedPaths.has(entry.path)) {
+      actions.push({
+        type: "skip",
+        path: entry.path,
+        fileId: entry.id,
+        sharedLength: 0,
+        localLength: 0
+      });
+      continue;
+    }
+    if (entry.kind === "dir") {
+      actions.push({
+        type: existingPaths.has(entry.path) ? "skip" : "create-dir",
+        path: entry.path,
+        fileId: entry.id,
+        sharedLength: 0,
+        localLength: 0
+      });
+      continue;
+    }
+    if (entry.binary || entry.omitted) {
+      actions.push({
+        type: "skip",
+        path: entry.path,
+        fileId: entry.id,
+        sharedLength: 0,
+        localLength: 0
+      });
+      continue;
+    }
+    const shared = getFileText(ydoc, entry.id)?.toString() ?? "";
+    actions.push({
+      type: existingPaths.has(entry.path) ? "skip" : "write-disk",
+      path: entry.path,
+      fileId: entry.id,
+      sharedLength: shared.length,
+      localLength: 0
+    });
+  }
+  return actions;
+}
+
+/**
  * Disk-backed sessions (host, local checkout, existing-folder sync) must
  * persist accepted remote Yjs text to the real file, even if the editor
  * tab is open. Virtual workspaces and local-origin typing do not write.

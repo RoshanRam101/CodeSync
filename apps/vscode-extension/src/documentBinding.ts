@@ -75,6 +75,7 @@ export class DocumentBinding implements vscode.Disposable {
   async afterInitialSync(options?: {
     allowSeed?: boolean;
     role?: "host" | "joiner";
+    preserveLocal?: boolean;
   }): Promise<void> {
     if (this.disposed) {
       return;
@@ -94,7 +95,7 @@ export class DocumentBinding implements vscode.Disposable {
       applyContentChangesToYText(this.ytext, this.ydoc, [
         { rangeOffset: 0, rangeLength: 0, text: local }
       ]);
-    } else if (plan === "apply-shared") {
+    } else if (plan === "apply-shared" && !options?.preserveLocal) {
       await this.replaceDocument(document, this.ytext.toString());
     }
   }

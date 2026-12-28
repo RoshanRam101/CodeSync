@@ -8,8 +8,11 @@ import {
   findVirtualFolderAuthority,
   parseBlockedSessions,
   parseProjectResume,
+  parseRevokeReloadState,
   parseVirtualResume,
+  planRevokeWorkspaceCleanup,
   planVirtualDocumentCleanup,
+  shouldExecuteRevokeReload,
   shouldRestoreProject,
   withSessionBlocked,
   PROJECT_RESUME_KEY,
@@ -162,6 +165,139 @@ describe("virtual editor cleanup after access loss", () => {
     );
     expect(plan.close).toEqual([]);
     expect(plan.keepDirty).toEqual([]);
+  });
+});
+
+describe("automatic window reload after revocation", () => {
+  const virtualBase = {
+    reason: "revoked" as const,
+    mode: "project" as const,
+    backing: "virtual" as const,
+    hasVirtualFolder: true,
+    reloadAlreadyPending: false
+  };
+
+  it("reloads automatically when the virtual workspace has only clean tabs", () => {
+    const decision = planRevokeWorkspaceCleanup({
+      ...virtualBase,
+      dirtyVirtualCount: 0
+    });
+    expect(decision).toEqual({
+      action: "reload",
+      needsConfirmation: false,
+      dirtyCount: 0
+    });
+    expect(shouldExecuteRevokeReload(decision, "not-required")).toBe(true);
+  });
+
+  it("asks before reloading when virtual documents are dirty", () => {
+    const decision = planRevokeWorkspaceCleanup({
+      ...virtualBase,
+      dirtyVirtualCount: 2
+    });
+    expect(decision.action).toBe("reload");
+    if (decision.action !== "reload") {
+      return;
+    }
+    expect(decision.needsConfirmation).toBe(true);
+    expect(decision.dirtyCount).toBe(2);
+    expect(shouldExecuteRevokeReload(decision, "accepted")).toBe(true);
+    expect(shouldExecuteRevokeReload(decision, "cancelled")).toBe(false);
+    expect(shouldExecuteRevokeReload(decision, "not-required")).toBe(false);
+  });
+
+  it("does not reload the host, a disk checkout, or a file session", () => {
+    expect(
+      planRevokeWorkspaceCleanup({
+        reason: "revoked",
+        mode: "project",
+        backing: "disk",
+        hasVirtualFolder: false,
+        dirtyVirtualCount: 0,
+        reloadAlreadyPending: false
+      }).action
+    ).toBe("notify-only");
+    expect(
+      planRevokeWorkspaceCleanup({
+        reason: "revoked",
+        mode: "file",
+        hasVirtualFolder: false,
+        dirtyVirtualCount: 0,
+        reloadAlreadyPending: false
+      }).action
+    ).toBe("notify-only");
+    expect(
+      planRevokeWorkspaceCleanup({
+        ...virtualBase,
+        reason: "other",
+        dirtyVirtualCount: 0
+      }).action
+    ).toBe("notify-only");
+  });
+
+  it("does not start a second reload when a revoke reload is already pending", () => {
+    const decision = planRevokeWorkspaceCleanup({
+      ...virtualBase,
+      dirtyVirtualCount: 0,
+      reloadAlreadyPending: true
+    });
+    expect(decision.action).toBe("notify-only");
+    expect(shouldExecuteRevokeReload(decision, "not-required")).toBe(false);
+  });
+
+  it("rejects a malformed one-shot reload flag", () => {
+    expect(parseRevokeReloadState(undefined)).toBeNull();
+    expect(parseRevokeReloadState({ sessionId: "x", message: "revoked" })).toBeNull();
+    expect(parseRevokeReloadState({ sessionId: "cs-abc123" })).toBeNull();
+  });
+
+  it("does not restore a revoked session after the one-shot reload flag", () => {
+    const pending = parseRevokeReloadState({
+      sessionId: "cs-abc123",
+      message: "Access to this CodeSync session was revoked by the host."
+    });
+    expect(pending?.sessionId).toBe("cs-abc123");
+    const blocked = withSessionBlocked({}, "cs-abc123");
+    const resume = parseProjectResume({
+      sessionId: "cs-abc123",
+      serverUrl: "ws://127.0.0.1:1234",
+      displayName: "Bob",
+      joinMode: "virtual",
+      rootUri: "codesync://cs-abc123/"
+    });
+    expect(shouldRestoreProject(resume, blocked)).toBe(false);
+    expect(
+      planRevokeWorkspaceCleanup({
+        reason: "revoked",
+        mode: "project",
+        backing: "virtual",
+        hasVirtualFolder: true,
+        dirtyVirtualCount: 0,
+        reloadAlreadyPending: Boolean(pending)
+      }).action
+    ).toBe("notify-only");
+  });
+
+  it("leaves an unrelated local workspace out of reload and tab cleanup", () => {
+    const other = parseProjectResume({
+      sessionId: "cs-def456",
+      serverUrl: "ws://127.0.0.1:1234",
+      displayName: "Bob",
+      joinMode: "checkout",
+      rootUri: "file:///tmp/workspace-b"
+    });
+    const blocked = withSessionBlocked({}, "cs-abc123");
+    expect(shouldRestoreProject(other, blocked)).toBe(true);
+    expect(
+      planRevokeWorkspaceCleanup({
+        reason: "revoked",
+        mode: "project",
+        backing: "disk",
+        hasVirtualFolder: false,
+        dirtyVirtualCount: 1,
+        reloadAlreadyPending: false
+      }).action
+    ).toBe("notify-only");
   });
 });
 

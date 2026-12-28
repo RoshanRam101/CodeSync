@@ -982,7 +982,7 @@ Joining requires **both** a valid invitation and explicit host approval. Default
 | Authentication | Fresh per-socket nonce, signed `CODESYNC-ACCESS-v1` payload, one-time use, ~120s TTL. Participant id cannot be spoofed: it is computed from the verified public key. |
 | Host | The first successfully signed hello on a session with no persisted host. Not inferred from a display name or a client-supplied role. |
 | Approval | Host sees chosen name + fingerprint, then Approve or Deny. Approvals bind to that identity + session and persist across server restarts (`session_access` / `session_participants`). Pending stays pending (no data) until an authorized host approves. |
-| Revoke | Host disconnects that identity and blocks reconnect even with the current invitation. The revoked client stops auto-reconnect, clears that session’s invitation cache, and shows **Access to this CodeSync session was revoked by the host.** (not a server-down error). Clean `codesync://` tabs close; unsaved virtual buffers stay so nothing is discarded. Local folders are not deleted. |
+| Revoke | Host disconnects that identity and blocks reconnect even with the current invitation. The revoked client stops auto-reconnect, clears that session’s invitation cache, and shows **Access to this CodeSync session was revoked by the host.** (not a server-down error). Clean `codesync://` tabs close. If the joiner had a virtual workspace, that **window** reloads once so Explorer drops `CodeSync cs-…`; unsaved virtual buffers require confirmation first. Host and local folders are not reloaded or deleted. |
 
 **Cryptographic device identity does not establish real-world human identity.** Anyone who can click through a prompt can pick the name “Roshan”. When confidentiality matters, the host must verify the person through a trusted channel (in person, a phone call, or another channel they already trust) and match the fingerprint they see.
 
@@ -1006,12 +1006,12 @@ Keep the stack on loopback, a VPN, or a private network unless you terminate TLS
 
 ### Local revocation UX check (not claimed passed)
 
-1. Follow the virtual join steps so Bob is admitted and has at least one `codesync://` file open.
-2. Optionally edit a virtual file and leave it unsaved.
-3. Roshan: Collaborators → revoke Bob.
-4. Bob should see **Access to this CodeSync session was revoked by the host.** The message must not say the server is down.
-5. Clean `codesync://` tabs close. Unsaved virtual tabs stay with a Save As warning. Calculator / other local folders are unchanged.
-6. Reload Bob’s window: the virtual session must not restore. Rejoin with the same device identity must fail. Device identity for other sessions is kept.
+1. Follow the virtual join steps so Bob is admitted and has at least one `codesync://` file open. Do **not** leave unsaved virtual edits.
+2. Roshan: Collaborators → revoke Bob.
+3. Bob’s window should disconnect immediately, then **reload on its own**. After reload, the `CodeSync cs-…` folder is gone and Calculator (or whatever local root was open) remains.
+4. Bob should see **Access to this CodeSync session was revoked by the host.** — not “Is the server running?” Roshan’s window must not reload.
+5. Repeat with an unsaved virtual file. Bob should get a confirmation explaining reload and Save As. **Keep Unsaved Tabs** must leave the dirty buffer, keep access revoked, and not reload. **Reload Window** uses VS Code’s native save/discard/cancel dialog; Cancel keeps the unsaved buffer and stays revoked.
+6. Rejoin with the same device identity must fail. Device identity for other sessions is kept. Do not run Developer: Reload Window unless a dirty-tab confirmation was cancelled.
 
 ### Local regression after 6.1 (not claimed passed)
 
@@ -1048,7 +1048,7 @@ Keep the stack on loopback, a VPN, or a private network unless you terminate TLS
 - Create Local Copy and Sync Existing Folder also add a workspace folder and can reload the extension. Resume metadata reconnects that recorded folder. Restore does not rewrite files already on disk. Unsynced local disk bytes that never entered Yjs can still be overwritten later by an accepted remote persist.
 - There is no `@vscode/test-electron` extension-host suite; reload is covered by persist/restore unit and PostgreSQL join tests.
 - Access control authenticates **devices**, not people. A stolen private key or a careless approval is full session access. Compose still binds Postgres **and** the optional sync-server port to localhost only.
-- After a participant is revoked, CodeSync stops reconnecting, tombstones the virtual FS, and closes **clean** `codesync://` tabs. Unsaved virtual buffers stay open so nothing is discarded. VS Code / Grok Build may still probe `codesync://…/.vscode` or similar while a multi-root folder is being removed; the provider stays registered and returns a revoked/unavailable error instead of ENOPRO. A leftover dirty tab after reload is not live-synced.
+- After a participant is revoked, CodeSync stops reconnecting, tombstones the virtual FS, and closes **clean** `codesync://` tabs. Removing a custom-scheme workspace folder often does **not** refresh Explorer, so the revoked joiner’s **window** reloads once via `workbench.action.reloadWindow` (host and disk-backed sessions do not). A one-shot `globalState` flag prevents reload loops and restores nothing for that session. Unsaved virtual buffers skip auto-reload until the user confirms; VS Code’s native save dialog may still appear. Grok Build may probe `codesync://…/.vscode` during teardown; the provider stays registered and returns Unavailable instead of ENOPRO.
 - Milestone 6.1 `wss://` and Docker are transport/ops. Host-approved access is local authorization, not a public-internet hardening suite (no rate limits, no TLS termination in Node).
 - Protected editing is coordination among connected clients, not authenticated access control. Anyone in the session can enable or disable it.
 - Display names are not lock identities. Owner ids are per connection; reconnecting creates a new id and does not keep previous locks.

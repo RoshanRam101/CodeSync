@@ -32,6 +32,8 @@ export type AccessFailureKind =
 
 export const ACCESS_REVOKED_MESSAGE =
   "Access to this CodeSync session was revoked by the host.";
+export const ACCESS_REVOKED_RELOAD_PROMPT =
+  "Reload this window to remove the disconnected CodeSync workspace. Unsaved CodeSync files cannot be written back to the session. Use Save As to keep a local copy. Local folders are not deleted.";
 export const ACCESS_DENIED_MESSAGE =
   "The host denied this join request. No project data was sent.";
 export const ACCESS_INVALID_INVITE_MESSAGE =

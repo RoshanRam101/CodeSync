@@ -1,8 +1,10 @@
 import {
   ACCESS_REVOKED_MESSAGE,
+  ACCESS_REVOKED_RELOAD_PROMPT,
   BLOCKED_SESSIONS_KEY,
   CODESYNC_URI_SCHEME,
   FILE_SESSION_LOCK_ID,
+  REVOKE_RELOAD_KEY,
   SESSION_KIND_PROJECT,
   VIRTUAL_RESUME_KEY,
   classifyAccessFailure,
@@ -10,7 +12,10 @@ import {
   type AccessFailure,
   isSessionBlocked,
   parseBlockedSessions,
+  parseRevokeReloadState,
+  planRevokeWorkspaceCleanup,
   planVirtualDocumentCleanup,
+  shouldExecuteRevokeReload,
   shouldRestoreProject,
   withSessionBlocked,
   applySyncPlanToDisk,
@@ -145,45 +150,64 @@ export class SessionController implements vscode.Disposable {
     const blocked = parseBlockedSessions(
       this.context.globalState.get(BLOCKED_SESSIONS_KEY)
     );
+    const pendingReload = parseRevokeReloadState(
+      this.context.globalState.get(REVOKE_RELOAD_KEY)
+    );
+    if (pendingReload) {
+      await this.context.globalState.update(REVOKE_RELOAD_KEY, undefined);
+    }
     const virtualId = findVirtualFolderAuthority(folders);
+    const revokedIds = new Set(Object.keys(blocked));
+    if (pendingReload) {
+      revokedIds.add(pendingReload.sessionId);
+    }
+    const revokeReason = pendingReload?.message ?? ACCESS_REVOKED_MESSAGE;
     for (const document of vscode.workspace.textDocuments) {
       if (document.uri.scheme !== CODESYNC_URI_SCHEME) {
         continue;
       }
       const tabId = decodeVirtualAuthority(document.uri.authority);
-      if (tabId && isSessionBlocked(blocked, tabId)) {
-        this.fileSystem?.tombstone(tabId, ACCESS_REVOKED_MESSAGE);
+      if (tabId && revokedIds.has(tabId)) {
+        this.fileSystem?.tombstone(tabId, revokeReason);
       }
     }
-    const blockedId =
-      (resume && isSessionBlocked(blocked, resume.sessionId)
-        ? resume.sessionId
-        : undefined) ??
-      (virtualId && isSessionBlocked(blocked, virtualId) ? virtualId : undefined);
-    if (blockedId) {
+    const staleVirtualId =
+      (virtualId && revokedIds.has(virtualId) ? virtualId : undefined) ??
+      pendingReload?.sessionId;
+    if (staleVirtualId) {
+      this.fileSystem?.tombstone(staleVirtualId, revokeReason);
+      this.removeWorkspaceFolder(this.fileSystem?.rootUri(staleVirtualId));
+    }
+    if (pendingReload) {
+      this.statusBar.reset(pendingReload.message);
+      void vscode.window.showWarningMessage(pendingReload.message);
+    }
+    if (resume && revokedIds.has(resume.sessionId)) {
       await this.clearProjectResume();
-      this.fileSystem?.tombstone(blockedId, ACCESS_REVOKED_MESSAGE);
-      this.removeWorkspaceFolder(this.fileSystem?.rootUri(blockedId));
-      this.statusBar.reset("Access revoked");
+      if (!pendingReload) {
+        this.statusBar.reset("Access revoked");
+      }
       return;
     }
-    if (!shouldRestoreProject(resume, blocked) && !virtualId) {
+    const liveVirtualId =
+      virtualId && !revokedIds.has(virtualId) ? virtualId : undefined;
+    if (!shouldRestoreProject(resume, blocked) && !liveVirtualId) {
       return;
     }
 
     if (!resume) {
-      if (!virtualId) {
+      if (!liveVirtualId) {
         return;
       }
-      this.fileSystem?.markPending(virtualId);
+      this.fileSystem?.markPending(liveVirtualId);
       this.statusBar.setState({
         status: "error",
-        sessionId: virtualId,
+        sessionId: liveVirtualId,
         message:
           "Virtual folder is disconnected. Join the project session again. Local files were not modified."
       });
       void vscode.window.showWarningMessage(
-        `CodeSync found a virtual folder for ${virtualId} but has no reconnect metadata. Use Join Project Collaboration with that session ID. Your other local folders were not modified.`
+        `CodeSync found a virtual folder for ${liveVirtualId} but has no reconnect metadata. Use Join Project Collaboration with that session ID. Your other local folders were not modified.`
       );
       return;
     }
@@ -1465,6 +1489,10 @@ export class SessionController implements vscode.Disposable {
     }
     this.endingSession = true;
     const current = session ?? this.session;
+    let cleanupPlan: ReturnType<typeof planVirtualDocumentCleanup> = {
+      close: [],
+      keepDirty: []
+    };
     if (current) {
       try {
         current.provider.disconnect();
@@ -1476,9 +1504,10 @@ export class SessionController implements vscode.Disposable {
         await this.rememberBlockedSession(current.sessionId);
       }
       if (current.mode === "project" && current.backing === "virtual") {
-        await this.closeCleanVirtualEditors(current.sessionId, failure.userMessage);
+        cleanupPlan = await this.closeCleanVirtualEditors(current.sessionId);
       }
     }
+    const hasVirtualFolder = this.hasVirtualWorkspaceFolder(current);
     await this.teardownSession({
       removeVirtualFolder: true,
       clearResume: true,
@@ -1488,7 +1517,73 @@ export class SessionController implements vscode.Disposable {
         current?.mode === "project" ? failure.userMessage : undefined
     });
     this.statusBar.reset(failure.userMessage);
-    void vscode.window.showWarningMessage(failure.userMessage);
+    await this.finishAccessLossUi(failure, current, cleanupPlan, hasVirtualFolder);
+  }
+
+  private hasVirtualWorkspaceFolder(session: ActiveSession | undefined): boolean {
+    if (!session || session.mode !== "project" || session.backing !== "virtual") {
+      return false;
+    }
+    if (session.virtualFolder) {
+      return true;
+    }
+    return (vscode.workspace.workspaceFolders ?? []).some(
+      (folder) =>
+        folder.uri.scheme === CODESYNC_URI_SCHEME &&
+        folder.uri.authority === session.sessionId
+    );
+  }
+
+  private async finishAccessLossUi(
+    failure: AccessFailure,
+    session: ActiveSession | undefined,
+    cleanupPlan: ReturnType<typeof planVirtualDocumentCleanup>,
+    hasVirtualFolder: boolean
+  ): Promise<void> {
+    const pendingReload = parseRevokeReloadState(
+      this.context.globalState.get(REVOKE_RELOAD_KEY)
+    );
+    const decision = planRevokeWorkspaceCleanup({
+      reason: failure.kind === "revoked" ? "revoked" : "other",
+      mode: session?.mode ?? "file",
+      backing: session?.mode === "project" ? session.backing : undefined,
+      hasVirtualFolder,
+      dirtyVirtualCount: cleanupPlan.keepDirty.length,
+      reloadAlreadyPending: Boolean(pendingReload)
+    });
+    if (decision.action !== "reload") {
+      void vscode.window.showWarningMessage(failure.userMessage);
+      return;
+    }
+    let confirmation: "not-required" | "accepted" | "cancelled" = "not-required";
+    if (decision.needsConfirmation) {
+      const choice = await vscode.window.showWarningMessage(
+        `${failure.userMessage} ${ACCESS_REVOKED_RELOAD_PROMPT}`,
+        { modal: true },
+        "Reload Window",
+        "Keep Unsaved Tabs"
+      );
+      confirmation = choice === "Reload Window" ? "accepted" : "cancelled";
+    }
+    if (!shouldExecuteRevokeReload(decision, confirmation)) {
+      if (confirmation === "cancelled") {
+        return;
+      }
+      void vscode.window.showWarningMessage(failure.userMessage);
+      return;
+    }
+    if (session) {
+      await this.context.globalState.update(REVOKE_RELOAD_KEY, {
+        sessionId: session.sessionId,
+        message: failure.userMessage
+      });
+    }
+    try {
+      await vscode.commands.executeCommand("workbench.action.reloadWindow");
+    } catch {
+      await this.context.globalState.update(REVOKE_RELOAD_KEY, undefined);
+      void vscode.window.showWarningMessage(failure.userMessage);
+    }
   }
 
   private async rememberBlockedSession(sessionId: string): Promise<void> {
@@ -1502,9 +1597,8 @@ export class SessionController implements vscode.Disposable {
   }
 
   private async closeCleanVirtualEditors(
-    sessionId: string,
-    revokedMessage: string
-  ): Promise<void> {
+    sessionId: string
+  ): Promise<ReturnType<typeof planVirtualDocumentCleanup>> {
     const plan = planVirtualDocumentCleanup(
       vscode.workspace.textDocuments.map((document) => ({
         uri: document.uri.toString(),
@@ -1527,11 +1621,7 @@ export class SessionController implements vscode.Disposable {
       });
       await vscode.commands.executeCommand("workbench.action.closeActiveEditor");
     }
-    if (plan.keepDirty.length > 0) {
-      await vscode.window.showWarningMessage(
-        `${revokedMessage} ${plan.keepDirty.length} unsaved CodeSync file(s) were left open. Use File > Save As to keep a local copy. Live sync has stopped. Local folders were not deleted.`
-      );
-    }
+    return plan;
   }
 
   private failConnect(

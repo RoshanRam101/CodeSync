@@ -15,6 +15,8 @@ export const VIRTUAL_RESUME_KEY = "codesync.virtualResume";
 /** Same globalState key; payload now covers virtual, checkout, and sync-folder. */
 export const PROJECT_RESUME_KEY = VIRTUAL_RESUME_KEY;
 export const BLOCKED_SESSIONS_KEY = "codesync.blockedSessions";
+/** One-shot flag so a post-revoke window reload cannot loop. */
+export const REVOKE_RELOAD_KEY = "codesync.revokeReload";
 
 export type ResumeJoinMode = "virtual" | "checkout" | "sync-folder";
 
@@ -301,6 +303,79 @@ export function parseVirtualResume(value: unknown): VirtualResumeState | null {
     sessionId: normalizeSessionId(record.sessionId),
     serverUrl: record.serverUrl.replace(/\/+$/, ""),
     displayName: record.displayName.trim()
+  };
+}
+
+export interface RevokeReloadState {
+  sessionId: string;
+  message: string;
+}
+
+export interface RevokeCleanupInput {
+  reason: "revoked" | "other";
+  mode: "file" | "project";
+  backing?: "disk" | "virtual";
+  hasVirtualFolder: boolean;
+  dirtyVirtualCount: number;
+  reloadAlreadyPending: boolean;
+}
+
+export type RevokeCleanupDecision =
+  | { action: "notify-only" }
+  | { action: "reload"; needsConfirmation: boolean; dirtyCount: number };
+
+/**
+ * VS Code often leaves a removed codesync:// workspace folder visible in
+ * Explorer until the window reloads. Hosts and disk-backed joiners must not
+ * reload. A pending one-shot flag prevents reload loops after activate.
+ */
+export function planRevokeWorkspaceCleanup(
+  input: RevokeCleanupInput
+): RevokeCleanupDecision {
+  if (input.reloadAlreadyPending || input.reason !== "revoked") {
+    return { action: "notify-only" };
+  }
+  if (
+    input.mode !== "project" ||
+    input.backing !== "virtual" ||
+    !input.hasVirtualFolder
+  ) {
+    return { action: "notify-only" };
+  }
+  return {
+    action: "reload",
+    needsConfirmation: input.dirtyVirtualCount > 0,
+    dirtyCount: input.dirtyVirtualCount
+  };
+}
+
+export function shouldExecuteRevokeReload(
+  decision: RevokeCleanupDecision,
+  confirmation: "not-required" | "accepted" | "cancelled"
+): boolean {
+  if (decision.action !== "reload") {
+    return false;
+  }
+  if (!decision.needsConfirmation) {
+    return confirmation !== "cancelled";
+  }
+  return confirmation === "accepted";
+}
+
+export function parseRevokeReloadState(value: unknown): RevokeReloadState | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+  const record = value as { sessionId?: unknown; message?: unknown };
+  if (typeof record.sessionId !== "string" || !isValidSessionId(record.sessionId)) {
+    return null;
+  }
+  if (typeof record.message !== "string" || record.message.trim().length === 0) {
+    return null;
+  }
+  return {
+    sessionId: normalizeSessionId(record.sessionId),
+    message: record.message.trim()
   };
 }
 

@@ -22,6 +22,8 @@ export interface SyncServerOptions {
   environment?: NodeEnvironment;
   lockLeaseMs?: number;
   lockRenewMs?: number;
+  /** Default true. Protocol tests that predate access control pass false. */
+  accessControl?: boolean;
 }
 
 export interface SyncServer {
@@ -76,7 +78,8 @@ export async function startSyncServer(
       try {
         const room = await getOrCreateRoom(rooms, loading, roomName, store, {
           leaseMs: options.lockLeaseMs,
-          renewMs: options.lockRenewMs
+          renewMs: options.lockRenewMs,
+          accessControl: options.accessControl
         });
         wss.handleUpgrade(request, socket, head, (ws) => {
           wss.emit("connection", ws, request, room);
@@ -203,7 +206,11 @@ function getOrCreateRoom(
   loading: Map<string, Promise<CollaborationRoom>>,
   name: string,
   store: DocumentStore,
-  lockOptions: { leaseMs?: number; renewMs?: number }
+  lockOptions: {
+    leaseMs?: number;
+    renewMs?: number;
+    accessControl?: boolean;
+  }
 ): Promise<CollaborationRoom> {
   const existing = rooms.get(name);
   if (existing) {

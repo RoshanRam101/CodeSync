@@ -46,6 +46,14 @@ class FailingDocumentStore implements DocumentStore {
     throw new Error("forced persist failure");
   }
 
+  async loadAccess(): Promise<null> {
+    return null;
+  }
+
+  async saveAccess(): Promise<void> {
+    return;
+  }
+
   async ping(): Promise<void> {
     return;
   }
@@ -96,6 +104,7 @@ describe("PostgreSQL persistence", () => {
 
   async function start(customStore: DocumentStore = store): Promise<SyncServer> {
     const server = await startSyncServer({
+      accessControl: false,
       host: "127.0.0.1",
       port: 0,
       store: customStore

@@ -1,14 +1,17 @@
 import {
   DEFAULT_LOCK_LEASE_MS,
   DEFAULT_LOCK_RENEW_MS,
+  decodeAccessMessage,
   decodeLockMessage,
   deleteEntry,
+  encodeAccessMessage,
   encodeLockMessage,
   entriesAffectedByFsPath,
   FS_ORIGIN,
   generateOwnerId,
   renameEntry,
   MAX_AWARENESS_UPDATE_BYTES,
+  MESSAGE_ACCESS,
   MESSAGE_AWARENESS,
   MESSAGE_LOCK,
   MESSAGE_QUERY_AWARENESS,
@@ -16,6 +19,7 @@ import {
   projectPreview,
   sessionKind,
   YTEXT_FIELD,
+  type AccessMessage,
   type LockMessage,
   type LockView
 } from "@codesync/shared";
@@ -25,6 +29,7 @@ import { WebSocket, type RawData } from "ws";
 import * as awarenessProtocol from "y-protocols/awareness";
 import * as syncProtocol from "y-protocols/sync";
 import * as Y from "yjs";
+import { AccessManager, type AccessEffect } from "./accessManager.js";
 import { LockManager, type LockClock } from "./lockManager.js";
 import { RESTORE_ORIGIN, type DocumentStore } from "./store.js";
 
@@ -45,6 +50,7 @@ export interface RoomLockOptions {
   leaseMs?: number;
   renewMs?: number;
   clock?: LockClock;
+  accessControl?: boolean;
 }
 
 interface PendingBroadcast {
@@ -67,11 +73,13 @@ export class CollaborationRoom {
   readonly awareness: awarenessProtocol.Awareness;
   readonly connections = new Map<WebSocket, Set<number>>();
   readonly locks: LockManager;
+  readonly access: AccessManager | undefined;
   private restored = false;
   private destroyed = false;
   private persistChain: Promise<void> = Promise.resolve();
   private pendingBroadcasts: PendingBroadcast[] = [];
   private expireTimer: ReturnType<typeof setInterval> | undefined;
+  private readonly admitted = new Set<WebSocket>();
 
   private constructor(
     readonly name: string,
@@ -88,6 +96,10 @@ export class CollaborationRoom {
     );
     this.doc.on("update", this.handleDocUpdate);
     this.awareness.on("update", this.handleAwarenessUpdate);
+    this.access =
+      lockOptions.accessControl === false
+        ? undefined
+        : new AccessManager(name, store);
   }
 
   static async restore(
@@ -99,6 +111,9 @@ export class CollaborationRoom {
     const snapshot = await store.load(name);
     if (snapshot && snapshot.byteLength > 0) {
       Y.applyUpdate(room.doc, snapshot, RESTORE_ORIGIN);
+    }
+    if (room.access) {
+      await room.access.restore();
     }
     room.restored = true;
     room.expireTimer = setInterval(() => {
@@ -136,15 +151,11 @@ export class CollaborationRoom {
     socket.on("message", (data) => {
       this.handleMessage(socket, toUint8Array(data));
     });
-    this.sendSyncStep1(socket);
-    this.sendAwarenessSnapshot(socket);
-    this.sendLockMessage(socket, {
-      type: "hello",
-      ownerId,
-      leaseMs: this.locks.leaseMs,
-      renewMs: this.locks.renewMs
-    });
-    this.sendLockState(socket);
+    if (this.access) {
+      this.sendAccess(socket, this.access.issueChallenge(socket));
+      return;
+    }
+    this.admitConnection(socket);
   }
 
   removeConnection(socket: WebSocket): void {
@@ -153,6 +164,8 @@ export class CollaborationRoom {
       return;
     }
     this.connections.delete(socket);
+    this.admitted.delete(socket);
+    this.access?.detach(socket);
     const released = this.locks.detach(socket);
     if (controlledIds.size > 0) {
       awarenessProtocol.removeAwarenessStates(
@@ -171,6 +184,7 @@ export class CollaborationRoom {
     if (this.pendingBroadcasts.length > 0) {
       await this.flushPersist().catch(() => undefined);
     }
+    await this.access?.waitForIdle();
   }
 
   async destroy(): Promise<void> {
@@ -272,6 +286,13 @@ export class CollaborationRoom {
     try {
       const decoder = decoding.createDecoder(message);
       const messageType = decoding.readVarUint(decoder);
+      if (messageType === MESSAGE_ACCESS) {
+        this.handleAccess(socket, message);
+        return;
+      }
+      if (!this.isAdmitted(socket)) {
+        return;
+      }
       switch (messageType) {
         case MESSAGE_SYNC: {
           if (this.locks.protectionEnabled && isClientWrite(message)) {
@@ -533,6 +554,85 @@ export class CollaborationRoom {
     send(socket, encodeLockMessage(message));
   }
 
+  private isAdmitted(socket: WebSocket): boolean {
+    return !this.access || this.admitted.has(socket);
+  }
+
+  private admitConnection(socket: WebSocket): void {
+    if (!this.connections.has(socket) || this.admitted.has(socket)) {
+      return;
+    }
+    this.admitted.add(socket);
+    const ownerId = this.locks.ownerIdFor(socket);
+    this.sendSyncStep1(socket);
+    this.sendAwarenessSnapshot(socket);
+    if (ownerId) {
+      this.sendLockMessage(socket, {
+        type: "hello",
+        ownerId,
+        leaseMs: this.locks.leaseMs,
+        renewMs: this.locks.renewMs
+      });
+    }
+    this.sendLockState(socket);
+    if (this.access?.roleFor(socket) === "host") {
+      this.sendAccess(socket, this.access.roster());
+      for (const request of this.access.pendingRequests()) {
+        this.sendAccess(socket, request);
+      }
+    }
+  }
+
+  private handleAccess(socket: WebSocket, raw: Uint8Array): void {
+    if (!this.access) {
+      return;
+    }
+    const parsed = decodeAccessMessage(raw);
+    if (!parsed) {
+      return;
+    }
+    if (parsed.type === "hello") {
+      this.applyAccessEffect(this.access.handleHello(socket, parsed), socket);
+      return;
+    }
+    const effect = this.access.handleHostCommand(socket, parsed);
+    if (effect) {
+      this.applyAccessEffect(effect, socket);
+    }
+  }
+
+  private applyAccessEffect(effect: AccessEffect, origin: WebSocket): void {
+    if (effect.reply) {
+      this.sendAccess(origin, effect.reply);
+    }
+    if (effect.notifyHosts && this.access) {
+      for (const host of this.access.hostSockets()) {
+        this.sendAccess(host, effect.notifyHosts);
+      }
+    }
+    if (effect.notifyParticipant && this.access) {
+      for (const socket of this.access.socketsFor(
+        effect.notifyParticipant.participantId
+      )) {
+        this.sendAccess(socket, effect.notifyParticipant.message);
+      }
+    }
+    for (const socket of effect.admit ?? []) {
+      this.admitConnection(socket);
+    }
+    for (const socket of effect.disconnect ?? []) {
+      try {
+        socket.close(4001, "access-denied");
+      } catch {
+        socket.terminate();
+      }
+    }
+  }
+
+  private sendAccess(socket: WebSocket, message: AccessMessage): void {
+    send(socket, encodeAccessMessage(message));
+  }
+
   private sendSyncStep1(socket: WebSocket): void {
     const encoder = encoding.createEncoder();
     encoding.writeVarUint(encoder, MESSAGE_SYNC);
@@ -559,7 +659,7 @@ export class CollaborationRoom {
 
   private broadcast(message: Uint8Array, origin: unknown): void {
     for (const socket of this.connections.keys()) {
-      if (socket !== origin) {
+      if (socket !== origin && this.isAdmitted(socket)) {
         send(socket, message);
       }
     }

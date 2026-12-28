@@ -123,10 +123,12 @@ Unlike conventional concurrent editing, Protected Editing Mode provides explicit
 
 ### Workspace Permissions
 
-- Authenticate collaborating developers
-- Support workspace owners, editors, and viewers
-- Restrict unauthorized access to shared codebases
-- Manage collaboration invitations and permissions
+Host-approved participant access is local and free. It does **not** use OAuth, cloud identity providers, or paid services.
+
+- Persistent Ed25519 device identity (private key in VS Code SecretStorage)
+- Invitation token plus explicit host approval before any project data
+- Host can approve, deny, or revoke a participant; rotation invalidates unused invitations
+- Cryptographic device identity does **not** prove real-world human identity
 
 ---
 
@@ -522,8 +524,8 @@ Cursor and Grok Build **cannot** run two Extension Development Host debug sessio
 
 3. Two new editor windows should open: `workspace-a` (Roshan) and `workspace-b` (Bob). They use separate `--user-data-dir` and `--extensions-dir` folders under `.vscode-test-user-data/`.
 4. In window A, open `shared.txt`. Keep that tab open.
-5. Command Palette (`⇧⌘P`) → **CodeSync: Start Collaboration Session**. The session ID is copied. Status bar should show `CodeSync cs-…`.
-6. In window B, open `shared.txt`. Command Palette → **CodeSync: Join Collaboration Session** → paste the ID → **Join**.
+5. Command Palette (`⇧⌘P`) → **CodeSync: Start Collaboration Session**. The session ID **and invitation** are copied. Status bar should show `CodeSync cs-…`. Note the device fingerprint.
+6. In window B, open `shared.txt`. Command Palette → **CodeSync: Join Collaboration Session** → paste the session ID → paste the `inv-…` invitation → **Join**. Window A must **Approve** Bob’s fingerprint (verify out of band if the file is confidential) before B receives any text.
 7. Type in A; B should update. Type in B; A should update.
 8. Edit different lines at the same time. Both buffers should converge.
 9. Move the caret in A; B should show a named Roshan cursor. Select text in B; A should show Bob's highlight.
@@ -602,6 +604,12 @@ Restarting only the Node server must not wipe sessions. Restarting the Postgres 
 | `CodeSync: Unlock My File` | Release this collaborator's locks on the active file |
 | `CodeSync: Unlock My Selection` | Release this collaborator's locks that overlap the selection |
 | `CodeSync: Show Active Locks` | List current locks, owners, and remaining lease time |
+| `CodeSync: Copy Invitation` | Host: copy the current invitation token (a secret) |
+| `CodeSync: Rotate Invitation` | Host: invalidate the old token; pending joiners are disconnected |
+| `CodeSync: Show Device Fingerprint` | Show this device’s key fingerprint (not a person’s identity) |
+| `CodeSync: Approve Participant` | Host: admit a pending device |
+| `CodeSync: Deny Participant` | Host: reject a pending device |
+| `CodeSync: Revoke Participant` | Host: disconnect an approved device and block reconnect |
 
 ---
 
@@ -684,7 +692,7 @@ Do **not** treat these steps as already passed. Confirm them yourself.
 1. `npm run db:up` then `npm run start:server`.
 2. `npm run dev:hosts` — Workspace A (Roshan) and Workspace B (Bob).
 3. In A: Command Palette → **CodeSync: Start Project Collaboration** → confirm the share preview. Copy the ID.
-4. In B: **CodeSync: Join Project Collaboration** → paste the ID → keep the default **Open Virtual Workspace**. Bob’s Calculator (or fixture) files on disk must not change.
+4. In B: **CodeSync: Join Project Collaboration** → paste the ID **and invitation** → wait for A to approve the fingerprint → keep the default **Open Virtual Workspace**. Bob’s Calculator (or fixture) files on disk must not change.
 5. B should show a `codesync://` folder with A's `README.md`, `package.json`, and `src/` tree. Open the virtual `src/main.ts`; it should match Roshan. Bob’s original local `src/main.ts` must still be his own file.
 6. Roshan edits `src/main.ts`. Bob’s file updates without saving.
 7. Bob edits `src/utils.ts`. Roshan sees it.
@@ -800,7 +808,7 @@ Do **not** treat these steps as already passed. Confirm them yourself.
 
 1. `npm run db:up` then `npm run start:server`.
 2. `npm run dev:hosts` — Workspace A (Roshan) and Workspace B (Bob).
-3. In A: **CodeSync: Start Project Collaboration**. In B: **Join Project Collaboration** with that ID.
+3. In A: **CodeSync: Start Project Collaboration**. In B: **Join Project Collaboration** with that ID and invitation; A approves B.
 4. Edit freely. Unrestricted Yjs should still work; protection is off.
 5. Either window: **CodeSync: Enable Protected Editing**. Both Locks views should show it on. Status bar grows a lock icon.
 6. Roshan, with `src/main.ts` focused: **CodeSync: Lock Current File**. Bob should see the lock and a file highlight.
@@ -870,7 +878,7 @@ Do **not** treat these steps as already passed. Confirm them yourself.
 1. `npm run db:up` then `npm run start:server`.
 2. `npm run dev:hosts` — Workspace A (Website/Roshan) and Workspace B (Calculator/Bob). Note Bob’s `src/main.ts`.
 3. A: **Start Project Collaboration**.
-4. B: **Join Project Collaboration** → paste the ID → **Open Virtual Workspace**.
+4. B: **Join Project Collaboration** → paste the ID and invitation → A approves → **Open Virtual Workspace**.
 5. VS Code may briefly show an untitled multi-root workspace. After it settles, the `CodeSync cs-…` folder must list Roshan’s `src/main.ts`, `src/utils.ts`, and other shared files — not an empty tree. Bob’s original `src/main.ts` on disk must be unchanged.
 6. Bob edits the virtual `src/main.ts`. Roshan’s local Website file updates. Calculator is still unchanged.
 7. B: **Leave Project Collaboration**. Calculator is still unchanged.
@@ -918,7 +926,7 @@ The upgrade handler only needs the session ID path (`/cs-…`). It does not read
 
 ### Database migrations
 
-SQL files in `apps/sync-server/migrations/` are applied in name order on every successful PostgreSQL connect (`001_create_sessions.sql`, `002_session_kind.sql`). They are idempotent (`IF NOT EXISTS` / compatible `ALTER`). `npm run db:migrate` is the same path without leaving the server running. Add new numbered files; never rewrite applied production files in place.
+SQL files in `apps/sync-server/migrations/` are applied in name order on every successful PostgreSQL connect (`001_create_sessions.sql`, `002_session_kind.sql`, `003_access_control.sql`). They are idempotent (`IF NOT EXISTS` / compatible `ALTER`). `npm run db:migrate` is the same path without leaving the server running. Add new numbered files; never rewrite applied production files in place. Invitation **plaintext is never stored**; only a SHA-256 hash and participant public keys are persisted.
 
 ### Container and provider start
 
@@ -963,23 +971,38 @@ Do not create these resources from this repository. Approximate public list pric
 
 Prefer a provider that terminates HTTPS and WebSocket upgrades for you. Keep PostgreSQL **not** reachable from the public internet.
 
-### Security risks deferred to Phase 6.2
+### Host-approved participant access
 
-The following are **known gaps**. Milestone 6.1 does not close them.
+Joining requires **both** a valid invitation and explicit host approval. Default is deny: Yjs, file trees, awareness, locks, and project metadata are not sent until both succeed.
+
+| Piece | Behavior |
+| --- | --- |
+| Device identity | Ed25519 key pair. Participant id and fingerprint are derived from the public key. The private key is stored in VS Code SecretStorage (`codesync.deviceIdentity.v1`). Display names are labels only. |
+| Invitation | `inv-` + 64 hex. Stored as SHA-256. Host copies/rotates it. Rotation invalidates the old token, disconnects pending joiners, and does **not** silently keep unapproved access. Approved devices stay approved but need the new token to reconnect. The host reconnects by proving the host key (no invite). |
+| Authentication | Fresh per-socket nonce, signed `CODESYNC-ACCESS-v1` payload, one-time use, ~120s TTL. Participant id cannot be spoofed: it is computed from the verified public key. |
+| Host | The first successfully signed hello on a session with no persisted host. Not inferred from a display name or a client-supplied role. |
+| Approval | Host sees chosen name + fingerprint, then Approve or Deny. Approvals bind to that identity + session and persist across server restarts (`session_access` / `session_participants`). Pending stays pending (no data) until an authorized host approves. |
+| Revoke | Host can disconnect that identity and block reconnect even with the current invitation. |
+
+**Cryptographic device identity does not establish real-world human identity.** Anyone who can click through a prompt can pick the name “Roshan”. When confidentiality matters, the host must verify the person through a trusted channel (in person, a phone call, or another channel they already trust) and match the fingerprint they see.
+
+This is local and free. There is no OAuth, third-party IdP, cloud login, or paid identity service.
+
+Protocol tests that predate access control pass `accessControl: false`. Production and `npm run start:server` leave access control **on**.
+
+### Remaining security gaps
 
 | Area | Risk today |
 | --- | --- |
-| Authentication | None. Anyone who can reach the WebSocket port can create or join sessions |
-| Session authorization | Session IDs are unguessable-ish (`cs-` + 8 hex) but are capabilities: knowledge of the ID is full access |
+| Human identity | Device keys are not people. Hosts must verify out of band when it matters |
 | Transport | Local `ws://` is plaintext. Production **must** use `wss://` via a proxy; the Node process does not terminate TLS |
 | Rate limiting | None on HTTP, upgrades, or Yjs messages |
-| Payload limits | Awareness and lock frames have size caps; **Yjs document updates are not size-capped on the server** (project files are capped at 512 KB **in the extension**) |
+| Payload limits | Awareness, lock, and access frames have size caps; **Yjs document updates are not size-capped on the server** (project files are capped at 512 KB **in the extension**) |
 | Database credentials | `DATABASE_URL` is the secret. Compose’s `codesync/codesync` is for localhost only |
-| Source confidentiality | `sessions.yjs_state` is the full CRDT; `content_preview` is derived text/paths. A leaked DB dump is the project |
-| Reconnect / stale sessions | Rooms persist until you drop the row. There is no expiry, membership list, or revoke-other-clients API |
-| Display names | Labels, not identities. Locks use per-connection owner IDs |
+| Source confidentiality | `sessions.yjs_state` is the full CRDT; a leaked DB dump is the project. Invitation hashes and public keys are in `session_access` / `session_participants` |
+| Session IDs | Still unguessable-ish (`cs-` + 8 hex). Guessing an unused ID creates an empty session with the guesser as host |
 
-Until Phase 6.2 ships authentication, run the stack on loopback, a VPN, or a private network. Do not publish the port.
+Keep the stack on loopback, a VPN, or a private network unless you terminate TLS and treat invitations as secrets. Do not publish the Postgres port.
 
 ### Local regression after 6.1 (not claimed passed)
 
@@ -1015,8 +1038,8 @@ Until Phase 6.2 ships authentication, run the stack on loopback, a VPN, or a pri
 - Adding a `codesync://` folder uses a multi-root workspace. Leave removes that virtual folder and does not delete other roots.
 - Create Local Copy and Sync Existing Folder also add a workspace folder and can reload the extension. Resume metadata reconnects that recorded folder. Restore does not rewrite files already on disk. Unsynced local disk bytes that never entered Yjs can still be overwritten later by an accepted remote persist.
 - There is no `@vscode/test-electron` extension-host suite; reload is covered by persist/restore unit and PostgreSQL join tests.
-- The development server has no authentication. Do not expose it or PostgreSQL on a public network. Compose binds Postgres **and** the optional sync-server port to localhost only.
-- Milestone 6.1 does not make the service safe for the public internet. `wss://` and Docker are transport/ops, not access control.
+- Access control authenticates **devices**, not people. A stolen private key or a careless approval is full session access. Compose still binds Postgres **and** the optional sync-server port to localhost only.
+- Milestone 6.1 `wss://` and Docker are transport/ops. Host-approved access is local authorization, not a public-internet hardening suite (no rate limits, no TLS termination in Node).
 - Protected editing is coordination among connected clients, not authenticated access control. Anyone in the session can enable or disable it.
 - Display names are not lock identities. Owner ids are per connection; reconnecting creates a new id and does not keep previous locks.
 - Locks are not written to PostgreSQL. A server restart clears protection and all locks; document text is restored as in Milestone 2/4.

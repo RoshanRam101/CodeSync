@@ -81,6 +81,30 @@
       {
         "command": "codesync.exportProject",
         "title": "CodeSync: Export Shared Project"
+      },
+      {
+        "command": "codesync.copyInvitation",
+        "title": "CodeSync: Copy Invitation"
+      },
+      {
+        "command": "codesync.rotateInvitation",
+        "title": "CodeSync: Rotate Invitation"
+      },
+      {
+        "command": "codesync.showFingerprint",
+        "title": "CodeSync: Show Device Fingerprint"
+      },
+      {
+        "command": "codesync.approveParticipant",
+        "title": "CodeSync: Approve Participant"
+      },
+      {
+        "command": "codesync.denyParticipant",
+        "title": "CodeSync: Deny Participant"
+      },
+      {
+        "command": "codesync.revokeParticipant",
+        "title": "CodeSync: Revoke Participant"
       }
     ],
     "resourceLabelFormatters": [
@@ -117,7 +141,7 @@
     "viewsWelcome": [
       {
         "view": "codesync.collaborators",
-        "contents": "Start or join a CodeSync session to see who is editing.\n[Start File Session](command:codesync.startSession)\n[Join File Session](command:codesync.joinSession)\n[Start Project Session](command:codesync.startProjectSession)\n[Join Project Session](command:codesync.joinProjectSession)\n[Export Shared Project](command:codesync.exportProject)"
+        "contents": "Start or join a CodeSync session to see who is editing. Joiners need an invitation and host approval before any files are sent. Device fingerprints are not people.\n[Start File Session](command:codesync.startSession)\n[Join File Session](command:codesync.joinSession)\n[Start Project Session](command:codesync.startProjectSession)\n[Join Project Session](command:codesync.joinProjectSession)\n[Copy Invitation](command:codesync.copyInvitation)\n[Show Fingerprint](command:codesync.showFingerprint)\n[Export Shared Project](command:codesync.exportProject)"
       },
       {
         "view": "codesync.locks",
@@ -135,7 +159,7 @@
         "codesync.displayName": {
           "type": "string",
           "default": "",
-          "description": "Name shown to collaborators. If empty, CodeSync prompts when you join a session."
+          "description": "Name shown to collaborators. Labels only — not identity. If empty, CodeSync prompts when you join a session."
         },
         "codesync.exclude": {
           "type": "array",

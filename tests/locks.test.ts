@@ -64,6 +64,7 @@ describe("protected editing WebSocket enforcement", () => {
 
   async function start(options?: { lockLeaseMs?: number }): Promise<SyncServer> {
     const server = await startSyncServer({
+      accessControl: false,
       host: "127.0.0.1",
       port: 0,
       store: new MemoryDocumentStore(),
@@ -399,6 +400,7 @@ describe("protected editing WebSocket enforcement", () => {
   it("clears in-memory locks after a server restart while preserving Yjs text", async () => {
     const store = new MemoryDocumentStore();
     const first = await startSyncServer({
+      accessControl: false,
       host: "127.0.0.1",
       port: 0,
       store
@@ -415,6 +417,7 @@ describe("protected editing WebSocket enforcement", () => {
     await first.close();
 
     const second = await startSyncServer({
+      accessControl: false,
       host: "127.0.0.1",
       port: 0,
       store
@@ -469,6 +472,7 @@ describe("protected editing PostgreSQL compatibility", () => {
   it("persists document text without persisting ephemeral locks", async () => {
     const room = `cs-lock-pg-${Date.now()}`;
     const first = await startSyncServer({
+      accessControl: false,
       host: "127.0.0.1",
       port: 0,
       store
@@ -487,6 +491,7 @@ describe("protected editing PostgreSQL compatibility", () => {
     await first.close();
 
     const second = await startSyncServer({
+      accessControl: false,
       host: "127.0.0.1",
       port: 0,
       store
@@ -504,6 +509,7 @@ describe("protected editing PostgreSQL compatibility", () => {
   it("recovers a locked-file rename from PostgreSQL", async () => {
     const room = `cs-lock-pg-rename-${Date.now()}`;
     const first = await startSyncServer({
+      accessControl: false,
       host: "127.0.0.1",
       port: 0,
       store
@@ -536,6 +542,7 @@ describe("protected editing PostgreSQL compatibility", () => {
     await first.close();
 
     const second = await startSyncServer({
+      accessControl: false,
       host: "127.0.0.1",
       port: 0,
       store
@@ -567,6 +574,7 @@ describe("locked-file rename and move WebSocket integration", () => {
 
   async function start(): Promise<SyncServer> {
     const server = await startSyncServer({
+      accessControl: false,
       host: "127.0.0.1",
       port: 0,
       store: new MemoryDocumentStore()

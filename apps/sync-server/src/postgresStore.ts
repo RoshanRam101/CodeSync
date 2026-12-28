@@ -1,4 +1,4 @@
-import { redactSecrets } from "@codesync/shared";
+import { redactSecrets, type AccessRecord } from "@codesync/shared";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -94,6 +94,100 @@ export class PostgresDocumentStore implements DocumentStore {
     );
   }
 
+  async loadAccess(sessionId: string): Promise<AccessRecord | null> {
+    const access = await this.pool.query<{
+      host_participant_id: string | null;
+      invitation_hash: string | null;
+      invitation_generation: number;
+    }>(
+      `SELECT host_participant_id, invitation_hash, invitation_generation
+       FROM session_access WHERE session_id = $1`,
+      [sessionId]
+    );
+    const row = access.rows[0];
+    if (!row) {
+      return null;
+    }
+    const participants = await this.pool.query<{
+      participant_id: string;
+      public_key: string;
+      fingerprint: string;
+      display_name: string;
+      role: "host" | "collaborator";
+      status: "approved" | "pending" | "revoked" | "denied";
+      updated_at: Date;
+    }>(
+      `SELECT participant_id, public_key, fingerprint, display_name, role, status, updated_at
+       FROM session_participants WHERE session_id = $1`,
+      [sessionId]
+    );
+    return {
+      hostParticipantId: row.host_participant_id,
+      invitationHash: row.invitation_hash,
+      invitationGeneration: row.invitation_generation,
+      participants: participants.rows.map((item) => ({
+        participantId: item.participant_id,
+        publicKey: item.public_key,
+        fingerprint: item.fingerprint,
+        displayName: item.display_name,
+        role: item.role,
+        status: item.status,
+        updatedAt: item.updated_at.getTime()
+      }))
+    };
+  }
+
+  async saveAccess(sessionId: string, record: AccessRecord): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        `INSERT INTO session_access (
+           session_id, host_participant_id, invitation_hash, invitation_generation, updated_at
+         ) VALUES ($1, $2, $3, $4, NOW())
+         ON CONFLICT (session_id) DO UPDATE SET
+           host_participant_id = EXCLUDED.host_participant_id,
+           invitation_hash = EXCLUDED.invitation_hash,
+           invitation_generation = EXCLUDED.invitation_generation,
+           updated_at = NOW()`,
+        [
+          sessionId,
+          record.hostParticipantId,
+          record.invitationHash,
+          record.invitationGeneration
+        ]
+      );
+      await client.query(
+        "DELETE FROM session_participants WHERE session_id = $1",
+        [sessionId]
+      );
+      for (const participant of record.participants) {
+        await client.query(
+          `INSERT INTO session_participants (
+             session_id, participant_id, public_key, fingerprint, display_name,
+             role, status, updated_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, to_timestamp($8 / 1000.0))`,
+          [
+            sessionId,
+            participant.participantId,
+            participant.publicKey,
+            participant.fingerprint,
+            participant.displayName,
+            participant.role,
+            participant.status,
+            participant.updatedAt
+          ]
+        );
+      }
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   async ping(): Promise<void> {
     await this.pool.query("SELECT 1");
   }
@@ -112,9 +206,19 @@ async function runMigrations(pool: pg.Pool): Promise<void> {
   const files = (await fs.readdir(migrationsDir))
     .filter((name) => name.endsWith(".sql"))
     .sort();
-  for (const file of files) {
-    const sql = await fs.readFile(path.join(migrationsDir, file), "utf8");
-    await pool.query(sql);
+  const client = await pool.connect();
+  try {
+    await client.query("SELECT pg_advisory_lock(73164208)");
+    try {
+      for (const file of files) {
+        const sql = await fs.readFile(path.join(migrationsDir, file), "utf8");
+        await client.query(sql);
+      }
+    } finally {
+      await client.query("SELECT pg_advisory_unlock(73164208)");
+    }
+  } finally {
+    client.release();
   }
 }
 

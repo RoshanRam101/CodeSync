@@ -25,6 +25,7 @@ describe("CodeSync synchronization server", () => {
 
   async function start() {
     const server = await startSyncServer({
+      accessControl: false,
       host: "127.0.0.1",
       port: 0,
       store: new MemoryDocumentStore()

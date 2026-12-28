@@ -1,5 +1,7 @@
+import type { AccessRole } from "@codesync/shared";
 import type { CollaboratorAwareness } from "@codesync/shared";
 import * as vscode from "vscode";
+import type { AccessRosterEntry, AccessSnapshot } from "./accessController.js";
 import type { ConnectionStatus } from "./statusBar.js";
 
 export interface PresenceSnapshot {
@@ -8,6 +10,10 @@ export interface PresenceSnapshot {
   localName?: string;
   localColor?: string;
   remotes: CollaboratorAwareness[];
+  fingerprint?: string;
+  accessRole?: AccessRole;
+  accessStatus?: AccessSnapshot["status"];
+  pending?: AccessRosterEntry[];
 }
 
 class CollaboratorItem extends vscode.TreeItem {
@@ -75,14 +81,48 @@ export class CollaboratorsView
     ];
 
     if (localName) {
+      const you =
+        this.snapshot.accessRole === "host"
+          ? "you · host"
+          : this.snapshot.accessStatus === "pending"
+            ? "you · waiting for approval"
+            : "you";
       items.push(
         new CollaboratorItem(
           localName,
-          "you",
+          you,
           localColor,
-          `${localName} (you)\n${localColor ?? ""}`.trim()
+          `${localName} (${you})\nFingerprint: ${this.snapshot.fingerprint ?? "unknown"}\n${localColor ?? ""}`.trim()
         )
       );
+    }
+
+    if (this.snapshot.fingerprint) {
+      items.push(
+        new CollaboratorItem(
+          `Fingerprint ${this.snapshot.fingerprint}`,
+          this.snapshot.accessRole ?? this.snapshot.accessStatus ?? "",
+          undefined,
+          `This device's cryptographic fingerprint.\nDisplay names are not identity.\n${this.snapshot.fingerprint}`
+        )
+      );
+    }
+
+    for (const pending of this.snapshot.pending ?? []) {
+      const item = new CollaboratorItem(
+        pending.displayName,
+        `pending · ${pending.fingerprint}`,
+        undefined,
+        `${pending.displayName} is waiting for host approval.\nFingerprint: ${pending.fingerprint}\nA fingerprint identifies a device key, not a person.`
+      );
+      if (this.snapshot.accessRole === "host") {
+        item.command = {
+          command: "codesync.approveParticipant",
+          title: "Approve participant",
+          arguments: [pending.participantId]
+        };
+      }
+      items.push(item);
     }
 
     if (status !== "connected") {

@@ -87,6 +87,27 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
     vscode.commands.registerCommand("codesync.exportProject", () =>
       sessions.exportProject()
+    ),
+    vscode.commands.registerCommand("codesync.copyInvitation", () =>
+      sessions.copyInvitation()
+    ),
+    vscode.commands.registerCommand("codesync.rotateInvitation", () =>
+      sessions.rotateInvitation()
+    ),
+    vscode.commands.registerCommand("codesync.showFingerprint", () =>
+      sessions.showFingerprint()
+    ),
+    vscode.commands.registerCommand(
+      "codesync.approveParticipant",
+      (participantId?: string) => sessions.approveParticipant(participantId)
+    ),
+    vscode.commands.registerCommand(
+      "codesync.denyParticipant",
+      (participantId?: string) => sessions.denyParticipant(participantId)
+    ),
+    vscode.commands.registerCommand(
+      "codesync.revokeParticipant",
+      (participantId?: string) => sessions.revokeParticipant(participantId)
     )
   );
 }

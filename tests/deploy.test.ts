@@ -51,6 +51,7 @@ describe("production configuration and probes", () => {
 
   it("serves health and readiness without leaking room identities", async () => {
     const server = await startSyncServer({
+      accessControl: false,
       host: "127.0.0.1",
       port: 0,
       store: new MemoryDocumentStore(),
@@ -83,6 +84,8 @@ describe("production configuration and probes", () => {
       kind: "postgres",
       load: (id) => inner.load(id),
       save: (id, state, preview, kind) => inner.save(id, state, preview, kind),
+      loadAccess: (id) => inner.loadAccess(id),
+      saveAccess: (id, record) => inner.saveAccess(id, record),
       ping: async () => {
         if (fail) {
           throw new Error("database down");
@@ -91,6 +94,7 @@ describe("production configuration and probes", () => {
       close: () => inner.close()
     };
     const server = await startSyncServer({
+      accessControl: false,
       host: "127.0.0.1",
       port: 0,
       store
@@ -106,6 +110,7 @@ describe("production configuration and probes", () => {
 
   it("stops serving after graceful shutdown", async () => {
     const server = await startSyncServer({
+      accessControl: false,
       host: "127.0.0.1",
       port: 0,
       store: new MemoryDocumentStore()

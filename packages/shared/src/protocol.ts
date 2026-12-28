@@ -17,6 +17,7 @@ export const MESSAGE_AWARENESS = 1;
 export const MESSAGE_AUTH = 2;
 export const MESSAGE_QUERY_AWARENESS = 3;
 export const MESSAGE_LOCK = 4;
+export const MESSAGE_ACCESS = 5;
 
 export interface CollaboratorPresence {
   name: string;

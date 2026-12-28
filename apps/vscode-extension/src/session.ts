@@ -16,6 +16,7 @@ import {
   formatProjectStats,
   generateSessionId,
   getFileText,
+  isValidInvitationToken,
   isValidSessionId,
   normalizeSessionId,
   parseProjectResume,
@@ -31,7 +32,17 @@ import * as vscode from "vscode";
 import WebSocket from "ws";
 import { WebsocketProvider } from "y-websocket";
 import * as Y from "yjs";
+import {
+  AccessController,
+  type AccessRosterEntry
+} from "./accessController.js";
 import { CollaboratorsView } from "./collaboratorsView.js";
+import {
+  IDENTITY_WARNING,
+  loadOrCreateDeviceIdentity,
+  loadStoredInvitation,
+  storeInvitation
+} from "./identity.js";
 import { LocksView } from "./locksView.js";
 import { ProtectionController } from "./protection.js";
 import {
@@ -91,6 +102,9 @@ export class SessionController implements vscode.Disposable {
   private session: ActiveSession | undefined;
   private readonly disposables: vscode.Disposable[] = [];
   private readonly protection: ProtectionController;
+  private access: AccessController | undefined;
+  private accessListener: { dispose: () => void } | undefined;
+  private readonly promptedRequests = new Set<string>();
   private fileSystem: CodeSyncFileSystem | undefined;
   private shuttingDown: Promise<void> | undefined;
 
@@ -168,7 +182,13 @@ export class SessionController implements vscode.Disposable {
         displayName: resume.displayName,
         seed: false,
         backing: "virtual",
-        serverUrl: resume.serverUrl
+        serverUrl: resume.serverUrl,
+        invitation:
+          (await loadStoredInvitation(
+            this.context.secrets,
+            resume.sessionId
+          )) ?? "",
+        asHost: false
       });
       const current = this.session;
       if (!current || current.mode !== "project") {
@@ -189,7 +209,11 @@ export class SessionController implements vscode.Disposable {
       displayName: resume.displayName,
       seed: false,
       backing: "disk",
-      serverUrl: resume.serverUrl
+      serverUrl: resume.serverUrl,
+      invitation:
+        (await loadStoredInvitation(this.context.secrets, resume.sessionId)) ??
+        "",
+      asHost: false
     });
     const current = this.session;
     if (!current || current.mode !== "project") {
@@ -271,8 +295,13 @@ export class SessionController implements vscode.Disposable {
       sessionId,
       editor,
       displayName,
-      seedIfEmpty: true
+      seedIfEmpty: true,
+      invitation: "",
+      asHost: true
     });
+    if (!this.session) {
+      return;
+    }
 
     await this.announceSession(sessionId, "file");
   }
@@ -300,8 +329,13 @@ export class SessionController implements vscode.Disposable {
       return;
     }
 
+    const invitation = await this.promptInvitation(sessionId);
+    if (!invitation) {
+      return;
+    }
+
     const proceed = await vscode.window.showWarningMessage(
-      "Joining will replace this editor with the shared document if the session already has content. Continue?",
+      "Joining will replace this editor with the shared document if the session already has content. The host must approve this device before any project data is sent. Continue?",
       { modal: true },
       "Join"
     );
@@ -313,7 +347,9 @@ export class SessionController implements vscode.Disposable {
       sessionId,
       editor,
       displayName,
-      seedIfEmpty: true
+      seedIfEmpty: true,
+      invitation,
+      asHost: false
     });
   }
 
@@ -353,8 +389,13 @@ export class SessionController implements vscode.Disposable {
       root,
       displayName,
       seed: true,
-      backing: "disk"
+      backing: "disk",
+      invitation: "",
+      asHost: true
     });
+    if (!this.session) {
+      return;
+    }
     await this.announceSession(sessionId, "project");
   }
 
@@ -373,11 +414,18 @@ export class SessionController implements vscode.Disposable {
       return;
     }
 
+    const invitation = await this.promptInvitation(sessionId);
+    if (!invitation) {
+      return;
+    }
+
     await this.connectProject({
       sessionId,
       displayName,
       seed: false,
-      backing: "virtual"
+      backing: "virtual",
+      invitation,
+      asHost: false
     });
     const current = this.session;
     if (!current || current.mode !== "project") {
@@ -468,6 +516,86 @@ export class SessionController implements vscode.Disposable {
     await this.copySessionId();
   }
 
+  async copyInvitation(): Promise<void> {
+    const token = this.access?.state.invitation;
+    if (!this.session || !this.access?.isHost || !token) {
+      await vscode.window.showInformationMessage(
+        "Only the session host can copy the invitation after the server admits this device."
+      );
+      return;
+    }
+    await vscode.env.clipboard.writeText(token);
+    await vscode.window.showInformationMessage(
+      `Copied invitation. Share it with people you want to admit. ${IDENTITY_WARNING}`
+    );
+  }
+
+  async rotateInvitation(): Promise<void> {
+    if (!this.session || !this.access?.isHost) {
+      await vscode.window.showInformationMessage(
+        "Only the session host can rotate the invitation."
+      );
+      return;
+    }
+    const confirm = await vscode.window.showWarningMessage(
+      "Rotate the invitation? The old token will stop working. Pending joiners are disconnected. Already approved devices stay approved but need the new invitation to reconnect.",
+      { modal: true },
+      "Rotate"
+    );
+    if (confirm !== "Rotate") {
+      return;
+    }
+    this.access.rotateInvitation();
+    await vscode.window.showInformationMessage(
+      "Invitation rotated. Copy the new invitation to share it."
+    );
+  }
+
+  async showFingerprint(): Promise<void> {
+    const fingerprint =
+      this.access?.state.fingerprint ??
+      (await loadOrCreateDeviceIdentity(this.context.secrets)).fingerprint;
+    await vscode.window.showInformationMessage(
+      `This device fingerprint: ${fingerprint}\n\n${IDENTITY_WARNING}`
+    );
+  }
+
+  async approveParticipant(participantId?: string): Promise<void> {
+    await this.hostDecide("approve", participantId);
+  }
+
+  async denyParticipant(participantId?: string): Promise<void> {
+    await this.hostDecide("deny", participantId);
+  }
+
+  async revokeParticipant(participantId?: string): Promise<void> {
+    if (!this.access?.isHost) {
+      await vscode.window.showInformationMessage(
+        "Only the session host can revoke a participant."
+      );
+      return;
+    }
+    const approved = this.access.state.roster.filter(
+      (item) => item.status === "approved" && item.role !== "host"
+    );
+    const target =
+      participantId ??
+      (
+        await vscode.window.showQuickPick(
+          approved.map((item) => ({
+            label: item.displayName,
+            description: item.fingerprint,
+            id: item.participantId
+          })),
+          { placeHolder: "Revoke which approved participant?" }
+        )
+      )?.id;
+    if (!target) {
+      return;
+    }
+    this.access.revoke(target);
+  }
+
   async leaveProject(): Promise<void> {
     if (!this.session || this.session.mode !== "project") {
       await this.clearProjectResume();
@@ -551,6 +679,44 @@ export class SessionController implements vscode.Disposable {
     await this.protection.showActiveLocks();
   }
 
+  private async hostDecide(
+    action: "approve" | "deny",
+    participantId?: string
+  ): Promise<void> {
+    if (!this.access?.isHost) {
+      await vscode.window.showInformationMessage(
+        "Only the session host can approve or deny join requests."
+      );
+      return;
+    }
+    const pending = this.access.state.pending;
+    const target =
+      participantId ??
+      (
+        await vscode.window.showQuickPick(
+          pending.map((item) => ({
+            label: item.displayName,
+            description: item.fingerprint,
+            id: item.participantId
+          })),
+          {
+            placeHolder:
+              action === "approve"
+                ? "Approve which pending participant?"
+                : "Deny which pending participant?"
+          }
+        )
+      )?.id;
+    if (!target) {
+      return;
+    }
+    if (action === "approve") {
+      this.access.approve(target);
+      return;
+    }
+    this.access.deny(target);
+  }
+
   private async confirmLeaveExisting(): Promise<boolean> {
     if (!this.session) {
       return true;
@@ -577,6 +743,27 @@ export class SessionController implements vscode.Disposable {
         isValidSessionId(value) ? undefined : "Use 3–64 letters, numbers, _ or -"
     });
     return sessionId ? normalizeSessionId(sessionId) : undefined;
+  }
+
+  private async promptInvitation(sessionId: string): Promise<string | undefined> {
+    const remembered = await loadStoredInvitation(this.context.secrets, sessionId);
+    const token = await vscode.window.showInputBox({
+      prompt:
+        "Enter the host's invitation token (inv-…). This proves you were invited, not who you are.",
+      placeHolder: "inv-…",
+      value: remembered,
+      ignoreFocusOut: true,
+      validateInput: (value) =>
+        isValidInvitationToken(value.trim())
+          ? undefined
+          : "Invitation tokens look like inv- followed by 64 hex characters"
+    });
+    if (!token) {
+      return undefined;
+    }
+    const trimmed = token.trim();
+    await storeInvitation(this.context.secrets, sessionId, trimmed);
+    return trimmed;
   }
 
   private async attachVirtualWorkspace(
@@ -842,6 +1029,7 @@ export class SessionController implements vscode.Disposable {
     current.project?.dispose();
     current.binding?.dispose();
     this.protection.detach();
+    this.detachAccess();
     if (options.clearResume) {
       await this.clearProjectResume();
       this.fileSystem?.clear();
@@ -935,16 +1123,31 @@ export class SessionController implements vscode.Disposable {
     sessionId: string,
     kind: "file" | "project"
   ): Promise<void> {
-    await vscode.env.clipboard.writeText(sessionId);
+    const invitation = this.access?.state.invitation;
+    const fingerprint = this.access?.state.fingerprint;
+    const share = invitation
+      ? `${sessionId}\n${invitation}`
+      : sessionId;
+    await vscode.env.clipboard.writeText(share);
     const copyAgain =
       kind === "project" ? "Copy Project Session ID" : "Copy Session ID";
     const label =
       kind === "project"
-        ? `CodeSync project session ${sessionId} started. The ID is on your clipboard — share it with collaborators.`
-        : `CodeSync session ${sessionId} started. The ID is on your clipboard — share it with collaborators.`;
-    const choice = await vscode.window.showInformationMessage(label, copyAgain);
+        ? `CodeSync project session ${sessionId} started.`
+        : `CodeSync session ${sessionId} started.`;
+    const identity = fingerprint ? ` This device fingerprint: ${fingerprint}.` : "";
+    const inviteHint = invitation
+      ? " Session ID and invitation are on your clipboard — share both. The invitation is a secret; rotating it invalidates unused copies."
+      : "";
+    const choice = await vscode.window.showInformationMessage(
+      `${label}${inviteHint}${identity} ${IDENTITY_WARNING}`,
+      copyAgain,
+      "Copy Invitation"
+    );
     if (choice === copyAgain) {
       await vscode.env.clipboard.writeText(sessionId);
+    } else if (choice === "Copy Invitation" && invitation) {
+      await vscode.env.clipboard.writeText(invitation);
     }
   }
 
@@ -953,6 +1156,8 @@ export class SessionController implements vscode.Disposable {
     editor: vscode.TextEditor;
     displayName: string;
     seedIfEmpty: boolean;
+    invitation: string;
+    asHost: boolean;
   }): Promise<void> {
     let serverUrl: string;
     try {
@@ -978,7 +1183,14 @@ export class SessionController implements vscode.Disposable {
     });
 
     const provider = this.createProvider(serverUrl, roomName, ydoc);
+    await this.attachAccess(
+      provider,
+      options.sessionId,
+      options.displayName,
+      options.invitation
+    );
     this.attachProtection(provider, ydoc);
+    provider.connect();
     const presence = new PresenceController(
       options.editor.document.uri,
       ydoc,
@@ -1006,6 +1218,7 @@ export class SessionController implements vscode.Disposable {
     this.bindProviderStatus(session, serverUrl);
 
     try {
+      await this.access?.waitUntilAdmitted(options.asHost ? 20_000 : 10 * 60_000);
       await waitForProviderSync(provider, 10_000);
       if (sessionKind(ydoc) === SESSION_KIND_PROJECT) {
         throw new Error(
@@ -1031,6 +1244,8 @@ export class SessionController implements vscode.Disposable {
     seed: boolean;
     backing: "disk" | "virtual";
     serverUrl?: string;
+    invitation: string;
+    asHost: boolean;
   }): Promise<void> {
     let serverUrl: string;
     try {
@@ -1051,7 +1266,14 @@ export class SessionController implements vscode.Disposable {
     });
 
     const provider = this.createProvider(serverUrl, roomName, ydoc);
+    await this.attachAccess(
+      provider,
+      options.sessionId,
+      options.displayName,
+      options.invitation
+    );
     this.attachProtection(provider, ydoc);
+    provider.connect();
     const presence = new PresenceController(
       undefined,
       ydoc,
@@ -1092,6 +1314,7 @@ export class SessionController implements vscode.Disposable {
     this.bindProviderStatus(session, serverUrl);
 
     try {
+      await this.access?.waitUntilAdmitted(options.asHost ? 20_000 : 10 * 60_000);
       await waitForProviderSync(provider, 15_000);
       if (!options.seed && sessionKind(ydoc) !== SESSION_KIND_PROJECT) {
         throw new Error(
@@ -1119,7 +1342,8 @@ export class SessionController implements vscode.Disposable {
   ): WebsocketProvider {
     return new WebsocketProvider(serverUrl, roomName, ydoc, {
       WebSocketPolyfill: WebSocket as unknown as typeof globalThis.WebSocket,
-      disableBc: true
+      disableBc: true,
+      connect: false
     });
   }
 
@@ -1129,6 +1353,20 @@ export class SessionController implements vscode.Disposable {
         return;
       }
       if (event.status === "connected") {
+        if (this.access && !this.access.isAdmitted) {
+          this.session.connection = "connecting";
+          this.session.presence.setConnection("reconnecting");
+          this.statusBar.setState({
+            status: "connecting",
+            sessionId: session.sessionId,
+            message:
+              this.access.state.status === "pending"
+                ? `Waiting for host approval · ${this.access.state.fingerprint}`
+                : "Authenticating this device"
+          });
+          this.refreshPresenceUi();
+          return;
+        }
         this.session.connection = "connected";
         this.session.presence.setConnection("connected");
         this.statusBar.setState({
@@ -1192,6 +1430,7 @@ export class SessionController implements vscode.Disposable {
     session.project?.dispose();
     session.binding?.dispose();
     this.protection.detach();
+    this.detachAccess();
     this.fileSystem?.unbind();
     if (session.mode === "project" && session.backing === "virtual") {
       this.fileSystem?.markPending(sessionId);
@@ -1239,7 +1478,11 @@ export class SessionController implements vscode.Disposable {
       status,
       localName: local.name,
       localColor: local.color,
-      remotes
+      remotes,
+      fingerprint: this.access?.state.fingerprint,
+      accessRole: this.access?.state.role,
+      pending: this.access?.state.pending ?? [],
+      accessStatus: this.access?.state.status
     });
     this.locksView.setSnapshot(
       protection,
@@ -1252,6 +1495,96 @@ export class SessionController implements vscode.Disposable {
     this.protection.attach(provider, ydoc);
     this.protection.fileIdForEditor = (editor) =>
       this.fileIdForDocument(editor.document);
+  }
+
+  private async attachAccess(
+    provider: WebsocketProvider,
+    sessionId: string,
+    displayName: string,
+    invitation: string
+  ): Promise<void> {
+    this.detachAccess();
+    const identity = await loadOrCreateDeviceIdentity(this.context.secrets);
+    this.access = new AccessController(
+      this.context.secrets,
+      identity,
+      sessionId,
+      displayName,
+      invitation
+    );
+    this.accessListener = this.access.onChange(() => {
+      void this.handleAccessChange();
+    });
+    this.access.attach(provider);
+  }
+
+  private detachAccess(): void {
+    this.accessListener?.dispose();
+    this.accessListener = undefined;
+    this.access?.detach();
+    this.access = undefined;
+    this.promptedRequests.clear();
+  }
+
+  private async handleAccessChange(): Promise<void> {
+    const access = this.access;
+    const current = this.session;
+    if (!access) {
+      return;
+    }
+    if (access.state.status === "denied" && current?.syncedOnce) {
+      await vscode.window.showErrorMessage(
+        access.state.deniedReason ?? "The host revoked this device."
+      );
+      await this.leave(access.state.deniedReason ?? "Access revoked");
+      return;
+    }
+    if (access.state.status === "pending" && current) {
+      this.statusBar.setState({
+        status: "connecting",
+        sessionId: current.sessionId,
+        message: `Waiting for host approval · ${access.state.fingerprint}`
+      });
+    }
+    if (access.isAdmitted && current?.syncedOnce) {
+      current.presence.setConnection("connected");
+    }
+    this.refreshPresenceUi();
+    if (!access.isHost) {
+      return;
+    }
+    for (const pending of access.state.pending) {
+      if (this.promptedRequests.has(pending.participantId)) {
+        continue;
+      }
+      this.promptedRequests.add(pending.participantId);
+      void this.promptHostApproval(pending);
+    }
+  }
+
+  private async promptHostApproval(pending: AccessRosterEntry): Promise<void> {
+    const stillPending = this.access?.state.pending.some(
+      (item) => item.participantId === pending.participantId
+    );
+    if (!stillPending) {
+      return;
+    }
+    const choice = await vscode.window.showWarningMessage(
+      `${pending.displayName} wants to join ${this.session?.sessionId ?? "this session"}.\nFingerprint: ${pending.fingerprint}\n\n${IDENTITY_WARNING}`,
+      { modal: true },
+      "Approve",
+      "Deny"
+    );
+    if (!this.access?.isHost) {
+      return;
+    }
+    if (choice === "Approve") {
+      this.access.approve(pending.participantId);
+      return;
+    }
+    if (choice === "Deny") {
+      this.access.deny(pending.participantId);
+    }
   }
 
   private currentFileContext():

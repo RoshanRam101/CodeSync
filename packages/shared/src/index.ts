@@ -19,6 +19,7 @@ export {
   DEFAULT_PORT,
   DEFAULT_WS_URL,
   LOCAL_ORIGIN,
+  MESSAGE_ACCESS,
   MESSAGE_AUTH,
   MESSAGE_AWARENESS,
   MESSAGE_LOCK,
@@ -225,3 +226,33 @@ export {
   type TextChange,
   type TextSpan
 } from "./locks.js";
+
+export {
+  ACCESS_CHALLENGE_TTL_MS,
+  ACCESS_PROTOCOL_VERSION,
+  MAX_ACCESS_MESSAGE_BYTES,
+  accessChallengePayload,
+  decodeAccessMessage,
+  decodePublicKey,
+  emptyAccessRecord,
+  encodeAccessMessage,
+  encodePublicKey,
+  fingerprintFromPublicKey,
+  generateDeviceIdentity,
+  generateInvitationToken,
+  generateNonce,
+  hashInvitationToken,
+  identityFromKeys,
+  isValidInvitationToken,
+  participantIdFromPublicKey,
+  publicKeyMatchesId,
+  sanitizeAccessName,
+  signAccessChallenge,
+  verifyAccessChallenge,
+  type AccessMessage,
+  type AccessParticipant,
+  type AccessRecord,
+  type AccessRole,
+  type AccessStatus,
+  type DeviceIdentity
+} from "./access.js";

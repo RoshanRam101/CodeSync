@@ -237,32 +237,6 @@ CodeSync/
 npm workspaces: `codesync`, `@codesync/sync-server`, `@codesync/shared`.
 
 ---
-
-## Current Limitations
-
-CodeSync is a **local MVP**. Core collaboration, persistence, and host-approved access have automated tests; two-window editor flows have been exercised locally. That is not the same as a hardened public deployment.
-
-**Not in this repository today**
-
-- Public hosting, cross-device validation, and Marketplace / VSIX distribution
-- GitHub Actions CI (hence no build badge)
-- Version history / snapshot rewind
-- Independent security audit
-- Rate limiting, TLS in-process, or Yjs payload size caps on the server
-- A browser IDE
-
-**Product limits that still apply locally**
-
-- Virtual workspaces are not ordinary folders. TypeScript, Git, the terminal, and many extensions expect `file://`. Use Create Local Copy when you need those tools.
-- Binary files and text files over 512 KB are not merged collaboratively.
-- The Yjs handshake still ships the whole room; virtual join only skips writing that snapshot onto the joiner’s existing disk.
-- Protected editing coordinates connected clients. It is not authenticated access control (invitations and approval are).
-- After revocation, VS Code may still probe `codesync://…/.vscode` while a folder is removed. The provider stays registered and returns unavailable rather than ENOPRO.
-
-Do not expose the server on a public network without TLS, a private database, and treating invitations as secrets.
-
----
-
 ## Roadmap
 
 Meaningful remaining release work:

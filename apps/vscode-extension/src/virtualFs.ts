@@ -84,6 +84,12 @@ export class CodeSyncFileSystem implements vscode.FileSystemProvider, vscode.Dis
     this.store.unbind();
   }
 
+  tombstone(sessionId: string, reason: string): void {
+    this.unobserve();
+    this.session = undefined;
+    this.store.tombstone(sessionId, reason);
+  }
+
   clear(): void {
     this.unbind();
     this.store.clear();
@@ -125,6 +131,11 @@ export class CodeSyncFileSystem implements vscode.FileSystemProvider, vscode.Dis
   stat(uri: vscode.Uri): vscode.FileStat {
     const relative = this.requirePath(uri);
     const result = this.store.stat(relative);
+    if (result === "closed") {
+      throw vscode.FileSystemError.Unavailable(
+        this.store.closeReason ?? "This CodeSync virtual workspace is no longer available."
+      );
+    }
     if (result === "pending-root" || (result && result.kind === "dir")) {
       return directoryStat();
     }
@@ -147,6 +158,11 @@ export class CodeSyncFileSystem implements vscode.FileSystemProvider, vscode.Dis
   readDirectory(uri: vscode.Uri): [string, vscode.FileType][] {
     const relative = this.requirePath(uri);
     const result = this.store.readDirectory(relative);
+    if (result === "closed") {
+      throw vscode.FileSystemError.Unavailable(
+        this.store.closeReason ?? "This CodeSync virtual workspace is no longer available."
+      );
+    }
     if (result === "pending") {
       return [];
     }
@@ -162,6 +178,11 @@ export class CodeSyncFileSystem implements vscode.FileSystemProvider, vscode.Dis
   readFile(uri: vscode.Uri): Uint8Array {
     const relative = this.requirePath(uri);
     const result = this.store.readFile(relative);
+    if (result === "closed") {
+      throw vscode.FileSystemError.Unavailable(
+        this.store.closeReason ?? "This CodeSync virtual workspace is no longer available."
+      );
+    }
     if (result === "pending") {
       throw vscode.FileSystemError.Unavailable(
         "CodeSync is reconnecting the virtual workspace…"
@@ -308,15 +329,21 @@ export class CodeSyncFileSystem implements vscode.FileSystemProvider, vscode.Dis
     const ydoc = this.session?.ydoc;
     if (!ydoc) {
       throw vscode.FileSystemError.Unavailable(
-        this.store.expectedSessionId
-          ? "CodeSync is reconnecting the virtual workspace…"
-          : "No CodeSync virtual workspace is connected."
+        this.store.closeReason ??
+          (this.store.expectedSessionId
+            ? "CodeSync is reconnecting the virtual workspace…"
+            : "No CodeSync virtual workspace is connected.")
       );
     }
     return ydoc;
   }
 
   private requireReady(): void {
+    if (this.store.closed) {
+      throw vscode.FileSystemError.Unavailable(
+        this.store.closeReason ?? "This CodeSync virtual workspace is no longer available."
+      );
+    }
     if (!this.store.ready) {
       throw vscode.FileSystemError.Unavailable(
         "CodeSync is reconnecting the virtual workspace…"

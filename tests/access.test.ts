@@ -241,9 +241,81 @@ describe("host-approved participant access", () => {
     expect(denied.type).toBe("denied");
     if (denied.type === "denied") {
       expect(denied.reason.toLowerCase()).toMatch(/revok/);
+      expect(denied.code).toBe("revoked");
     }
     await sleep(150);
     expect(inbox.dataTypes).toEqual([]);
+  });
+
+  it("stops a revoked y-websocket client from reconnecting or receiving project data", async () => {
+    const server = await start();
+    const sessionId = generateSessionId();
+    const hostIdentity = generateDeviceIdentity();
+    const hostDoc = new Y.Doc();
+    const hostProvider = new WebsocketProvider(server.url, sessionId, hostDoc, {
+      WebSocketPolyfill: WebSocket as unknown as typeof globalThis.WebSocket,
+      disableBc: true,
+      connect: false
+    });
+    const hostAccess = attachYjsAccess(hostProvider, hostIdentity, sessionId, "");
+    hostProvider.connect();
+    try {
+      await waitFor(() => hostAccess.role === "host", 6_000);
+      await waitForSync(hostProvider, 8_000);
+      const invitation = hostAccess.invitation ?? "";
+      const bob = generateDeviceIdentity();
+      const bobDoc = new Y.Doc();
+      const bobProvider = new WebsocketProvider(server.url, sessionId, bobDoc, {
+        WebSocketPolyfill: WebSocket as unknown as typeof globalThis.WebSocket,
+        disableBc: true,
+        connect: false
+      });
+      const bobAccess = attachYjsAccess(bobProvider, bob, sessionId, invitation);
+      bobProvider.connect();
+      try {
+        await waitFor(() => bobAccess.status === "pending", 6_000);
+        const hostWs = (hostProvider as unknown as { ws?: WebSocket }).ws;
+        if (!hostWs) {
+          throw new Error("host websocket missing");
+        }
+        hostWs.send(
+          encodeAccessMessage({
+            type: "approve",
+            participantId: bob.participantId
+          })
+        );
+        await waitFor(() => bobAccess.status === "admitted", 6_000);
+        await waitForSync(bobProvider, 8_000);
+        hostWs.send(
+          encodeAccessMessage({
+            type: "revoke",
+            participantId: bob.participantId
+          })
+        );
+        await waitFor(
+          () => bobAccess.status === "denied" || !bobProvider.shouldConnect,
+          6_000,
+          "bob was not halted after revoke"
+        );
+        expect(bobProvider.shouldConnect).toBe(false);
+        await sleep(600);
+        expect(server.getRoom(sessionId)?.connectionCount).toBe(1);
+        expect(bobProvider.synced).toBe(false);
+        const before = bobDoc.getText("content").toString();
+        hostDoc.getText("content").insert(0, "secret-after-revoke");
+        await sleep(400);
+        expect(bobDoc.getText("content").toString()).toBe(before);
+        expect(bobDoc.getText("content").toString()).not.toContain(
+          "secret-after-revoke"
+        );
+      } finally {
+        bobProvider.destroy();
+        bobDoc.destroy();
+      }
+    } finally {
+      hostProvider.destroy();
+      hostDoc.destroy();
+    }
   });
 
   it("lets an approved participant reconnect without a second approval", async () => {
@@ -571,6 +643,10 @@ function attachYjsAccess(
       if (bytes && peekMessageType(bytes) === MESSAGE_ACCESS) {
         const parsed = decodeAccessMessage(bytes);
         if (parsed?.type === "challenge") {
+          if (state.status === "denied") {
+            provider.disconnect();
+            return;
+          }
           ws.send(
             encodeAccessMessage({
               type: "hello",
@@ -596,6 +672,7 @@ function attachYjsAccess(
         }
         if (parsed?.type === "denied") {
           state.status = "denied";
+          provider.disconnect();
         }
         return;
       }

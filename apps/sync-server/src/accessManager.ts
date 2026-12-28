@@ -10,6 +10,7 @@ import {
   participantIdFromPublicKey,
   sanitizeAccessName,
   verifyAccessChallenge,
+  type AccessDenyCode,
   type AccessMessage,
   type AccessParticipant,
   type AccessRecord,
@@ -144,26 +145,27 @@ export class AccessManager {
 
   handleHello(socket: WebSocket, message: AccessMessage): AccessEffect {
     if (message.type !== "hello") {
-      return denyAndClose(socket, "Unexpected access message.");
+      return denyAndClose(socket, "Unexpected access message.", "auth");
     }
     const challenge = this.challenges.get(socket);
     if (!challenge || challenge.nonce !== message.nonce) {
-      return denyAndClose(socket, "Unknown or mismatched challenge.");
+      return denyAndClose(socket, "Unknown or mismatched challenge.", "auth");
     }
     if (Date.now() > challenge.expiresAt) {
       this.challenges.delete(socket);
       return denyAndClose(
         socket,
-        "Challenge expired. Reconnect and sign a fresh nonce."
+        "Challenge expired. Reconnect and sign a fresh nonce.",
+        "auth"
       );
     }
     const usedUntil = this.usedNonces.get(message.nonce);
     if (usedUntil && usedUntil > Date.now()) {
-      return denyAndClose(socket, "Challenge nonce was already used.");
+      return denyAndClose(socket, "Challenge nonce was already used.", "auth");
     }
     const publicKey = decodePublicKey(message.publicKey);
     if (!publicKey) {
-      return denyAndClose(socket, "Invalid public key.");
+      return denyAndClose(socket, "Invalid public key.", "auth");
     }
     if (
       !verifyAccessChallenge(
@@ -173,7 +175,7 @@ export class AccessManager {
         message.signature
       )
     ) {
-      return denyAndClose(socket, "Signature verification failed.");
+      return denyAndClose(socket, "Signature verification failed.", "auth");
     }
 
     this.usedNonces.set(message.nonce, challenge.expiresAt);
@@ -243,19 +245,28 @@ export class AccessManager {
     if (!isValidInvitationToken(message.invitation)) {
       return denyAndClose(
         socket,
-        "A valid invitation is required to request access."
+        "A valid invitation is required to request access.",
+        "invalid-invitation"
       );
     }
     if (
       !this.record.invitationHash ||
       hashInvitationToken(message.invitation) !== this.record.invitationHash
     ) {
-      return denyAndClose(socket, "Invitation is invalid or has been rotated.");
+      return denyAndClose(
+        socket,
+        "Invitation is invalid or has been rotated.",
+        "invalid-invitation"
+      );
     }
 
     const existing = this.participant(participantId);
     if (existing?.status === "revoked") {
-      return denyAndClose(socket, "This participant was revoked by the host.");
+      return denyAndClose(
+        socket,
+        "This participant was revoked by the host.",
+        "revoked"
+      );
     }
     if (existing?.status === "denied") {
       this.identities.set(socket, { participantId, role: "collaborator" });
@@ -388,10 +399,11 @@ export class AccessManager {
       status === "revoked"
         ? "The host revoked this participant."
         : "The host denied this join request.";
+    const code: AccessDenyCode = status === "revoked" ? "revoked" : "denied";
     return {
       notifyParticipant: {
         participantId,
-        message: { type: "denied", reason }
+        message: { type: "denied", reason, code }
       },
       notifyHosts: this.roster(),
       disconnect: sockets
@@ -464,9 +476,13 @@ export class AccessManager {
   }
 }
 
-function denyAndClose(socket: WebSocket, reason: string): AccessEffect {
+function denyAndClose(
+  socket: WebSocket,
+  reason: string,
+  code: AccessDenyCode
+): AccessEffect {
   return {
-    reply: { type: "denied", reason },
+    reply: { type: "denied", reason, code },
     disconnect: [socket]
   };
 }

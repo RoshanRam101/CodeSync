@@ -14,6 +14,7 @@ import {
 export const VIRTUAL_RESUME_KEY = "codesync.virtualResume";
 /** Same globalState key; payload now covers virtual, checkout, and sync-folder. */
 export const PROJECT_RESUME_KEY = VIRTUAL_RESUME_KEY;
+export const BLOCKED_SESSIONS_KEY = "codesync.blockedSessions";
 
 export type ResumeJoinMode = "virtual" | "checkout" | "sync-folder";
 
@@ -33,6 +34,18 @@ export type VirtualResolve =
   | { ok: true; relative: string; ready: boolean; sessionId: string }
   | { ok: false; reason: "unbound" | "mismatch" | "invalid" };
 
+export interface VirtualDocumentPlanItem {
+  uri: string;
+  scheme: string;
+  authority: string;
+  dirty: boolean;
+}
+
+export interface VirtualDocumentCleanupPlan {
+  close: string[];
+  keepDirty: string[];
+}
+
 /**
  * In-memory association between a codesync:// authority and the shared
  * Y.Doc. Survives the gap between workspace-folder registration and
@@ -42,6 +55,7 @@ export class VirtualProjectStore {
   private sessionId: string | undefined;
   private ydoc: Y.Doc | undefined;
   private pendingId: string | undefined;
+  private closedReason: string | undefined;
 
   get boundSessionId(): string | undefined {
     return this.sessionId;
@@ -52,10 +66,19 @@ export class VirtualProjectStore {
   }
 
   get ready(): boolean {
-    return Boolean(this.sessionId && this.ydoc);
+    return Boolean(this.sessionId && this.ydoc && !this.closedReason);
+  }
+
+  get closed(): boolean {
+    return Boolean(this.closedReason);
+  }
+
+  get closeReason(): string | undefined {
+    return this.closedReason;
   }
 
   markPending(sessionId: string): void {
+    this.closedReason = undefined;
     this.pendingId = normalizeSessionId(sessionId);
   }
 
@@ -63,6 +86,7 @@ export class VirtualProjectStore {
     this.sessionId = normalizeSessionId(sessionId);
     this.ydoc = ydoc;
     this.pendingId = undefined;
+    this.closedReason = undefined;
   }
 
   unbind(): void {
@@ -70,10 +94,22 @@ export class VirtualProjectStore {
     this.ydoc = undefined;
   }
 
+  /**
+   * Keep resolving this session's codesync:// URIs after live sync ends so
+   * leftover editors get a single closed-session error instead of ENOPRO.
+   */
+  tombstone(sessionId: string, reason: string): void {
+    this.sessionId = undefined;
+    this.ydoc = undefined;
+    this.pendingId = normalizeSessionId(sessionId);
+    this.closedReason = reason;
+  }
+
   clear(): void {
     this.sessionId = undefined;
     this.ydoc = undefined;
     this.pendingId = undefined;
+    this.closedReason = undefined;
   }
 
   resolve(authority: string, uriPath: string): VirtualResolve {
@@ -99,7 +135,10 @@ export class VirtualProjectStore {
 
   stat(
     relative: string
-  ): { kind: "dir" | "file"; size: number } | "pending-root" | null {
+  ): { kind: "dir" | "file"; size: number } | "pending-root" | "closed" | null {
+    if (this.closedReason) {
+      return "closed";
+    }
     if (relative === "" && !this.ready) {
       return this.expectedSessionId ? "pending-root" : null;
     }
@@ -122,7 +161,10 @@ export class VirtualProjectStore {
 
   readDirectory(
     relative: string
-  ): { name: string; kind: "file" | "dir" }[] | "pending" | null {
+  ): { name: string; kind: "file" | "dir" }[] | "pending" | "closed" | null {
+    if (this.closedReason) {
+      return "closed";
+    }
     if (!this.ready || !this.ydoc) {
       return relative === "" && this.expectedSessionId ? "pending" : null;
     }
@@ -135,7 +177,10 @@ export class VirtualProjectStore {
     return listVirtualChildren(uniqueEntriesByPath(this.ydoc), relative);
   }
 
-  readFile(relative: string): string | null | "pending" {
+  readFile(relative: string): string | null | "pending" | "closed" {
+    if (this.closedReason) {
+      return "closed";
+    }
     if (!this.ready || !this.ydoc) {
       return this.expectedSessionId ? "pending" : null;
     }
@@ -257,6 +302,69 @@ export function parseVirtualResume(value: unknown): VirtualResumeState | null {
     serverUrl: record.serverUrl.replace(/\/+$/, ""),
     displayName: record.displayName.trim()
   };
+}
+
+export function planVirtualDocumentCleanup(
+  documents: readonly VirtualDocumentPlanItem[],
+  sessionId: string
+): VirtualDocumentCleanupPlan {
+  const close: string[] = [];
+  const keepDirty: string[] = [];
+  const wanted = normalizeSessionId(sessionId);
+  for (const document of documents) {
+    if (document.scheme !== CODESYNC_URI_SCHEME) {
+      continue;
+    }
+    const authority = decodeVirtualAuthority(document.authority);
+    if (!authority || !authoritiesMatch(authority, wanted)) {
+      continue;
+    }
+    if (document.dirty) {
+      keepDirty.push(document.uri);
+    } else {
+      close.push(document.uri);
+    }
+  }
+  return { close, keepDirty };
+}
+
+export function parseBlockedSessions(
+  value: unknown
+): Record<string, "revoked"> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return {};
+  }
+  const blocked: Record<string, "revoked"> = {};
+  for (const [key, status] of Object.entries(value as Record<string, unknown>)) {
+    if (status === "revoked" && isValidSessionId(key)) {
+      blocked[normalizeSessionId(key)] = "revoked";
+    }
+  }
+  return blocked;
+}
+
+export function isSessionBlocked(
+  blocked: Record<string, "revoked">,
+  sessionId: string
+): boolean {
+  return blocked[normalizeSessionId(sessionId)] === "revoked";
+}
+
+export function withSessionBlocked(
+  blocked: Record<string, "revoked">,
+  sessionId: string
+): Record<string, "revoked"> {
+  return { ...blocked, [normalizeSessionId(sessionId)]: "revoked" };
+}
+
+export function shouldRestoreProject(
+  resume: ProjectResumeState | null,
+  blocked: Record<string, "revoked">
+): boolean {
+  if (!resume) {
+    return false;
+  }
+  return !isSessionBlocked(blocked, resume.sessionId);
 }
 
 export function findVirtualFolderAuthority(

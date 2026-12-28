@@ -173,6 +173,7 @@ export {
 } from "./snapshot.js";
 
 export {
+  BLOCKED_SESSIONS_KEY,
   PROJECT_RESUME_KEY,
   VIRTUAL_RESUME_KEY,
   VirtualProjectStore,
@@ -180,10 +181,17 @@ export {
   decodeVirtualAuthority,
   findResumeWorkspaceFolder,
   findVirtualFolderAuthority,
+  isSessionBlocked,
+  parseBlockedSessions,
   parseProjectResume,
   parseVirtualResume,
+  planVirtualDocumentCleanup,
+  shouldRestoreProject,
+  withSessionBlocked,
   type ProjectResumeState,
   type ResumeJoinMode,
+  type VirtualDocumentCleanupPlan,
+  type VirtualDocumentPlanItem,
   type VirtualResumeState,
   type VirtualResolve
 } from "./virtualStore.js";
@@ -228,10 +236,15 @@ export {
 } from "./locks.js";
 
 export {
+  ACCESS_AUTH_FAILED_MESSAGE,
   ACCESS_CHALLENGE_TTL_MS,
+  ACCESS_DENIED_MESSAGE,
+  ACCESS_INVALID_INVITE_MESSAGE,
   ACCESS_PROTOCOL_VERSION,
+  ACCESS_REVOKED_MESSAGE,
   MAX_ACCESS_MESSAGE_BYTES,
   accessChallengePayload,
+  classifyAccessFailure,
   decodeAccessMessage,
   decodePublicKey,
   emptyAccessRecord,
@@ -249,6 +262,9 @@ export {
   sanitizeAccessName,
   signAccessChallenge,
   verifyAccessChallenge,
+  type AccessDenyCode,
+  type AccessFailure,
+  type AccessFailureKind,
   type AccessMessage,
   type AccessParticipant,
   type AccessRecord,

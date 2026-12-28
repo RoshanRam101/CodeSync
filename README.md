@@ -304,7 +304,7 @@ While a device is offline, its local files cannot be updated remotely. CodeSync 
 
 ### Phase 7 — Reliability and Deployment
 - [x] Production configuration, health/readiness, container image, and deployment docs (Milestone 6.1)
-- [ ] Implement authentication and workspace permissions (Phase 6.2)
+- [x] Implement authentication and workspace permissions (Phase 6.2)
 - [ ] Add automated concurrency and reconnection tests
 - [ ] Implement version history and recovery
 - [ ] Configure CI/CD
@@ -314,7 +314,7 @@ While a device is offline, its local files cannot be updated remotely. CodeSync 
 
 ## Project Status
 
-**Status: Milestone 6.1 complete (production configuration; not publicly authenticated)**
+**Status: Milestone 6.2 complete (host-approved access; revocation UX; not a public-internet hardening suite)**
 
 The repository now contains a durable local prototype with collaborator awareness, project sessions, optional server-enforced locks, non-destructive project joining, and a production-ready **configuration** path for the Node.js sync server:
 
@@ -330,10 +330,10 @@ The repository now contains a durable local prototype with collaborator awarenes
 - Optional session-wide protected editing with whole-file and range locks
 - Default virtual join (`codesync://`) that never writes the joiner’s existing local files
 - Explicit local checkout, existing-folder conflict review, and snapshot export
-- Automated protocol, persistence, awareness, project, lock, join-safety, and production-config tests
+- Automated protocol, persistence, awareness, project, lock, join-safety, access-control, and production-config tests
 - Environment-based listen address, `wss://` client URLs, `/health` + `/ready`, Docker image, and documented PostgreSQL migrations
 
-Not in this milestone: authentication, public cloud deployment, VSIX publishing, browser IDE, Git, version history, or fully lazy Yjs sync (the room still transfers the whole document; virtual join only avoids **disk** writes). **Do not expose the server on a public network until Phase 6.2.**
+Not in this milestone: public cloud deployment, VSIX publishing, browser IDE, Git, version history, or fully lazy Yjs sync (the room still transfers the whole document; virtual join only avoids **disk** writes). Host-approved device access is on; the stack is still not a public-internet hardening suite.
 
 ---
 
@@ -982,7 +982,7 @@ Joining requires **both** a valid invitation and explicit host approval. Default
 | Authentication | Fresh per-socket nonce, signed `CODESYNC-ACCESS-v1` payload, one-time use, ~120s TTL. Participant id cannot be spoofed: it is computed from the verified public key. |
 | Host | The first successfully signed hello on a session with no persisted host. Not inferred from a display name or a client-supplied role. |
 | Approval | Host sees chosen name + fingerprint, then Approve or Deny. Approvals bind to that identity + session and persist across server restarts (`session_access` / `session_participants`). Pending stays pending (no data) until an authorized host approves. |
-| Revoke | Host can disconnect that identity and block reconnect even with the current invitation. |
+| Revoke | Host disconnects that identity and blocks reconnect even with the current invitation. The revoked client stops auto-reconnect, clears that session’s invitation cache, and shows **Access to this CodeSync session was revoked by the host.** (not a server-down error). Clean `codesync://` tabs close; unsaved virtual buffers stay so nothing is discarded. Local folders are not deleted. |
 
 **Cryptographic device identity does not establish real-world human identity.** Anyone who can click through a prompt can pick the name “Roshan”. When confidentiality matters, the host must verify the person through a trusted channel (in person, a phone call, or another channel they already trust) and match the fingerprint they see.
 
@@ -1003,6 +1003,15 @@ Protocol tests that predate access control pass `accessControl: false`. Producti
 | Session IDs | Still unguessable-ish (`cs-` + 8 hex). Guessing an unused ID creates an empty session with the guesser as host |
 
 Keep the stack on loopback, a VPN, or a private network unless you terminate TLS and treat invitations as secrets. Do not publish the Postgres port.
+
+### Local revocation UX check (not claimed passed)
+
+1. Follow the virtual join steps so Bob is admitted and has at least one `codesync://` file open.
+2. Optionally edit a virtual file and leave it unsaved.
+3. Roshan: Collaborators → revoke Bob.
+4. Bob should see **Access to this CodeSync session was revoked by the host.** The message must not say the server is down.
+5. Clean `codesync://` tabs close. Unsaved virtual tabs stay with a Save As warning. Calculator / other local folders are unchanged.
+6. Reload Bob’s window: the virtual session must not restore. Rejoin with the same device identity must fail. Device identity for other sessions is kept.
 
 ### Local regression after 6.1 (not claimed passed)
 
@@ -1039,6 +1048,7 @@ Keep the stack on loopback, a VPN, or a private network unless you terminate TLS
 - Create Local Copy and Sync Existing Folder also add a workspace folder and can reload the extension. Resume metadata reconnects that recorded folder. Restore does not rewrite files already on disk. Unsynced local disk bytes that never entered Yjs can still be overwritten later by an accepted remote persist.
 - There is no `@vscode/test-electron` extension-host suite; reload is covered by persist/restore unit and PostgreSQL join tests.
 - Access control authenticates **devices**, not people. A stolen private key or a careless approval is full session access. Compose still binds Postgres **and** the optional sync-server port to localhost only.
+- After a participant is revoked, CodeSync stops reconnecting, tombstones the virtual FS, and closes **clean** `codesync://` tabs. Unsaved virtual buffers stay open so nothing is discarded. VS Code / Grok Build may still probe `codesync://…/.vscode` or similar while a multi-root folder is being removed; the provider stays registered and returns a revoked/unavailable error instead of ENOPRO. A leftover dirty tab after reload is not live-synced.
 - Milestone 6.1 `wss://` and Docker are transport/ops. Host-approved access is local authorization, not a public-internet hardening suite (no rate limits, no TLS termination in Node).
 - Protected editing is coordination among connected clients, not authenticated access control. Anyone in the session can enable or disable it.
 - Display names are not lock identities. Owner ids are per connection; reconnecting creates a new id and does not keep previous locks.

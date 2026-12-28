@@ -1,8 +1,18 @@
 import {
+  ACCESS_REVOKED_MESSAGE,
+  BLOCKED_SESSIONS_KEY,
   CODESYNC_URI_SCHEME,
   FILE_SESSION_LOCK_ID,
   SESSION_KIND_PROJECT,
   VIRTUAL_RESUME_KEY,
+  classifyAccessFailure,
+  decodeVirtualAuthority,
+  type AccessFailure,
+  isSessionBlocked,
+  parseBlockedSessions,
+  planVirtualDocumentCleanup,
+  shouldRestoreProject,
+  withSessionBlocked,
   applySyncPlanToDisk,
   buildSyncPlan,
   checkoutEntries,
@@ -40,6 +50,7 @@ import { CollaboratorsView } from "./collaboratorsView.js";
 import {
   IDENTITY_WARNING,
   loadOrCreateDeviceIdentity,
+  clearStoredInvitation,
   loadStoredInvitation,
   storeInvitation
 } from "./identity.js";
@@ -107,6 +118,7 @@ export class SessionController implements vscode.Disposable {
   private readonly promptedRequests = new Set<string>();
   private fileSystem: CodeSyncFileSystem | undefined;
   private shuttingDown: Promise<void> | undefined;
+  private endingSession = false;
 
   setFileSystem(fileSystem: CodeSyncFileSystem): void {
     this.fileSystem = fileSystem;
@@ -130,7 +142,34 @@ export class SessionController implements vscode.Disposable {
     const resume = parseProjectResume(
       this.context.globalState.get(VIRTUAL_RESUME_KEY)
     );
+    const blocked = parseBlockedSessions(
+      this.context.globalState.get(BLOCKED_SESSIONS_KEY)
+    );
     const virtualId = findVirtualFolderAuthority(folders);
+    for (const document of vscode.workspace.textDocuments) {
+      if (document.uri.scheme !== CODESYNC_URI_SCHEME) {
+        continue;
+      }
+      const tabId = decodeVirtualAuthority(document.uri.authority);
+      if (tabId && isSessionBlocked(blocked, tabId)) {
+        this.fileSystem?.tombstone(tabId, ACCESS_REVOKED_MESSAGE);
+      }
+    }
+    const blockedId =
+      (resume && isSessionBlocked(blocked, resume.sessionId)
+        ? resume.sessionId
+        : undefined) ??
+      (virtualId && isSessionBlocked(blocked, virtualId) ? virtualId : undefined);
+    if (blockedId) {
+      await this.clearProjectResume();
+      this.fileSystem?.tombstone(blockedId, ACCESS_REVOKED_MESSAGE);
+      this.removeWorkspaceFolder(this.fileSystem?.rootUri(blockedId));
+      this.statusBar.reset("Access revoked");
+      return;
+    }
+    if (!shouldRestoreProject(resume, blocked) && !virtualId) {
+      return;
+    }
 
     if (!resume) {
       if (!virtualId) {
@@ -1007,6 +1046,7 @@ export class SessionController implements vscode.Disposable {
     clearResume: boolean;
     announce: boolean;
     reason?: string;
+    tombstoneReason?: string;
   }): Promise<void> {
     const current = this.session;
     this.session = undefined;
@@ -1030,7 +1070,9 @@ export class SessionController implements vscode.Disposable {
     current.binding?.dispose();
     this.protection.detach();
     this.detachAccess();
-    if (options.clearResume) {
+    if (options.tombstoneReason && current.mode === "project") {
+      this.fileSystem?.tombstone(current.sessionId, options.tombstoneReason);
+    } else if (options.clearResume) {
       await this.clearProjectResume();
       this.fileSystem?.clear();
     } else {
@@ -1038,6 +1080,9 @@ export class SessionController implements vscode.Disposable {
       if (current.mode === "project" && current.backing === "virtual") {
         this.fileSystem?.markPending(current.sessionId);
       }
+    }
+    if (options.clearResume) {
+      await this.clearProjectResume();
     }
     if (options.removeVirtualFolder && current.mode === "project") {
       this.removeWorkspaceFolder(current.virtualFolder);
@@ -1068,6 +1113,9 @@ export class SessionController implements vscode.Disposable {
   private onWorkspaceFoldersChanged(
     event: vscode.WorkspaceFoldersChangeEvent
   ): void {
+    if (this.endingSession) {
+      return;
+    }
     const current = this.session;
     if (!current || current.mode !== "project") {
       return;
@@ -1182,6 +1230,7 @@ export class SessionController implements vscode.Disposable {
       message: `Connecting to ${serverUrl}`
     });
 
+    this.endingSession = false;
     const provider = this.createProvider(serverUrl, roomName, ydoc);
     await this.attachAccess(
       provider,
@@ -1265,6 +1314,7 @@ export class SessionController implements vscode.Disposable {
       message: `Connecting to ${serverUrl}`
     });
 
+    this.endingSession = false;
     const provider = this.createProvider(serverUrl, roomName, ydoc);
     await this.attachAccess(
       provider,
@@ -1376,6 +1426,9 @@ export class SessionController implements vscode.Disposable {
         });
         this.refreshPresenceUi();
       } else if (event.status === "disconnected") {
+        if (this.endingSession || this.access?.state.status === "denied") {
+          return;
+        }
         const reconnecting = this.session.syncedOnce;
         this.session.connection = reconnecting ? "reconnecting" : "connecting";
         this.session.presence.setConnection("reconnecting");
@@ -1403,16 +1456,102 @@ export class SessionController implements vscode.Disposable {
     this.refreshPresenceUi();
   }
 
+  private async endSessionDueToAccess(
+    failure: AccessFailure,
+    session?: ActiveSession
+  ): Promise<void> {
+    if (this.endingSession) {
+      return;
+    }
+    this.endingSession = true;
+    const current = session ?? this.session;
+    if (current) {
+      try {
+        current.provider.disconnect();
+      } catch {
+        // Already closing.
+      }
+      await clearStoredInvitation(this.context.secrets, current.sessionId);
+      if (failure.kind === "revoked") {
+        await this.rememberBlockedSession(current.sessionId);
+      }
+      if (current.mode === "project" && current.backing === "virtual") {
+        await this.closeCleanVirtualEditors(current.sessionId, failure.userMessage);
+      }
+    }
+    await this.teardownSession({
+      removeVirtualFolder: true,
+      clearResume: true,
+      announce: false,
+      reason: failure.userMessage,
+      tombstoneReason:
+        current?.mode === "project" ? failure.userMessage : undefined
+    });
+    this.statusBar.reset(failure.userMessage);
+    void vscode.window.showWarningMessage(failure.userMessage);
+  }
+
+  private async rememberBlockedSession(sessionId: string): Promise<void> {
+    const blocked = parseBlockedSessions(
+      this.context.globalState.get(BLOCKED_SESSIONS_KEY)
+    );
+    await this.context.globalState.update(
+      BLOCKED_SESSIONS_KEY,
+      withSessionBlocked(blocked, sessionId)
+    );
+  }
+
+  private async closeCleanVirtualEditors(
+    sessionId: string,
+    revokedMessage: string
+  ): Promise<void> {
+    const plan = planVirtualDocumentCleanup(
+      vscode.workspace.textDocuments.map((document) => ({
+        uri: document.uri.toString(),
+        scheme: document.uri.scheme,
+        authority: document.uri.authority,
+        dirty: document.isDirty
+      })),
+      sessionId
+    );
+    for (const uri of plan.close) {
+      const document = vscode.workspace.textDocuments.find(
+        (item) => item.uri.toString() === uri
+      );
+      if (!document) {
+        continue;
+      }
+      await vscode.window.showTextDocument(document, {
+        preview: true,
+        preserveFocus: true
+      });
+      await vscode.commands.executeCommand("workbench.action.closeActiveEditor");
+    }
+    if (plan.keepDirty.length > 0) {
+      await vscode.window.showWarningMessage(
+        `${revokedMessage} ${plan.keepDirty.length} unsaved CodeSync file(s) were left open. Use File > Save As to keep a local copy. Live sync has stopped. Local folders were not deleted.`
+      );
+    }
+  }
+
   private failConnect(
     session: ActiveSession,
     sessionId: string,
     serverUrl: string,
     error: unknown
   ): void {
+    if (this.endingSession) {
+      return;
+    }
+    const classified = classifyAccessFailure(error, this.access?.state.denyCode);
+    if (classified.isAccessControl) {
+      void this.endSessionDueToAccess(classified, session);
+      return;
+    }
     if (this.session?.provider === session.provider) {
       this.session = undefined;
     }
-    void this.disposeFailedSession(session, sessionId, serverUrl, error);
+    void this.disposeFailedSession(session, sessionId, serverUrl, classified.userMessage);
   }
 
   private async disposeFailedSession(
@@ -1444,9 +1583,7 @@ export class SessionController implements vscode.Disposable {
       sessionId,
       message: errorMessage(error)
     });
-    void vscode.window.showErrorMessage(
-      `CodeSync could not sync with ${serverUrl}. Is the server running? ${errorMessage(error)}`
-    );
+    void vscode.window.showErrorMessage(errorMessage(error));
   }
 
   private refreshPresenceUi(): void {
@@ -1532,11 +1669,12 @@ export class SessionController implements vscode.Disposable {
     if (!access) {
       return;
     }
-    if (access.state.status === "denied" && current?.syncedOnce) {
-      await vscode.window.showErrorMessage(
-        access.state.deniedReason ?? "The host revoked this device."
+    if (access.state.status === "denied") {
+      const classified = classifyAccessFailure(
+        access.state.deniedReason,
+        access.state.denyCode
       );
-      await this.leave(access.state.deniedReason ?? "Access revoked");
+      await this.endSessionDueToAccess(classified, current);
       return;
     }
     if (access.state.status === "pending" && current) {
@@ -1649,6 +1787,10 @@ export class SessionController implements vscode.Disposable {
   }
 }
 
+function providerShouldConnect(provider: WebsocketProvider): boolean {
+  return (provider as unknown as { shouldConnect?: boolean }).shouldConnect !== false;
+}
+
 function waitForProviderSync(
   provider: WebsocketProvider,
   timeoutMs: number
@@ -1656,6 +1798,10 @@ function waitForProviderSync(
   return new Promise((resolve, reject) => {
     if (provider.synced) {
       resolve();
+      return;
+    }
+    if (!providerShouldConnect(provider)) {
+      reject(new Error("Session connection was stopped."));
       return;
     }
 
@@ -1672,12 +1818,21 @@ function waitForProviderSync(
       resolve();
     };
 
+    const onStatus = (event: { status: string }) => {
+      if (event.status === "disconnected" && !providerShouldConnect(provider)) {
+        cleanup();
+        reject(new Error("Session connection was stopped."));
+      }
+    };
+
     const cleanup = () => {
       clearTimeout(timer);
       provider.off("sync", onSync);
+      provider.off("status", onStatus);
     };
 
     provider.on("sync", onSync);
+    provider.on("status", onStatus);
     if (provider.synced) {
       cleanup();
       resolve();

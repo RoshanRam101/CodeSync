@@ -1,10 +1,12 @@
 import {
+  classifyAccessFailure,
   decodeAccessMessage,
   encodeAccessMessage,
   encodePublicKey,
   peekMessageType,
   signAccessChallenge,
   MESSAGE_ACCESS,
+  type AccessDenyCode,
   type AccessMessage,
   type AccessRole,
   type AccessStatus,
@@ -35,6 +37,7 @@ export interface AccessSnapshot {
   invitation?: string;
   status: "idle" | "challenging" | "pending" | "admitted" | "denied";
   deniedReason?: string;
+  denyCode?: AccessDenyCode;
   pending: AccessRosterEntry[];
   roster: AccessRosterEntry[];
 }
@@ -94,6 +97,10 @@ export class AccessController {
     this.provider = provider;
     this.statusHandler = (event: { status: string }) => {
       if (event.status === "connected") {
+        if (this.snapshot.status === "denied") {
+          this.haltReconnect();
+          return;
+        }
         this.snapshot = {
           ...this.snapshot,
           status:
@@ -118,9 +125,11 @@ export class AccessController {
       return Promise.resolve();
     }
     if (this.snapshot.status === "denied") {
-      return Promise.reject(
-        new Error(this.snapshot.deniedReason ?? "Access denied.")
+      const failure = classifyAccessFailure(
+        this.snapshot.deniedReason,
+        this.snapshot.denyCode
       );
+      return Promise.reject(new Error(failure.userMessage));
     }
     return new Promise((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout>;
@@ -186,6 +195,10 @@ export class AccessController {
 
   private onAccessMessage(message: AccessMessage): void {
     if (message.type === "challenge") {
+      if (this.snapshot.status === "denied") {
+        this.haltReconnect();
+        return;
+      }
       this.snapshot = { ...this.snapshot, status: "challenging" };
       this.send({
         type: "hello",
@@ -231,12 +244,20 @@ export class AccessController {
       return;
     }
     if (message.type === "denied") {
+      const failure = classifyAccessFailure(message.reason, message.code);
       this.snapshot = {
         ...this.snapshot,
         status: "denied",
-        deniedReason: message.reason
+        deniedReason: failure.userMessage,
+        denyCode: failure.kind === "revoked" ||
+          failure.kind === "denied" ||
+          failure.kind === "invalid-invitation" ||
+          failure.kind === "auth"
+          ? failure.kind
+          : message.code
       };
-      this.rejectWaiters(new Error(message.reason));
+      this.haltReconnect();
+      this.rejectWaiters(new Error(failure.userMessage));
       this.emit();
       return;
     }
@@ -270,6 +291,14 @@ export class AccessController {
       };
       this.emit();
       return;
+    }
+  }
+
+  private haltReconnect(): void {
+    try {
+      this.provider?.disconnect();
+    } catch {
+      // Provider may already be closing.
     }
   }
 

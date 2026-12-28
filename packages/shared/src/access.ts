@@ -19,6 +19,25 @@ const PARTICIPANT_PREFIX = "p-";
 
 export type AccessRole = "host" | "collaborator";
 export type AccessStatus = "approved" | "pending" | "revoked" | "denied";
+export type AccessDenyCode =
+  | "revoked"
+  | "denied"
+  | "invalid-invitation"
+  | "auth";
+export type AccessFailureKind =
+  | AccessDenyCode
+  | "sync-timeout"
+  | "network"
+  | "unknown";
+
+export const ACCESS_REVOKED_MESSAGE =
+  "Access to this CodeSync session was revoked by the host.";
+export const ACCESS_DENIED_MESSAGE =
+  "The host denied this join request. No project data was sent.";
+export const ACCESS_INVALID_INVITE_MESSAGE =
+  "That invitation is invalid or has been rotated.";
+export const ACCESS_AUTH_FAILED_MESSAGE =
+  "This device could not prove its identity to the CodeSync server.";
 
 export interface DeviceIdentity {
   publicKeySpki: Uint8Array;
@@ -62,7 +81,7 @@ export type AccessMessage =
       invitation?: string;
     }
   | { type: "pending"; participantId: string; fingerprint: string; displayName: string }
-  | { type: "denied"; reason: string }
+  | { type: "denied"; reason: string; code?: AccessDenyCode }
   | {
       type: "request";
       participantId: string;
@@ -232,6 +251,117 @@ export function decodeAccessMessage(data: Uint8Array): AccessMessage | null {
 
 export function sanitizeAccessName(name: string): string {
   return sanitizeDisplayName(name) ?? "Collaborator";
+}
+
+export interface AccessFailure {
+  kind: AccessFailureKind;
+  userMessage: string;
+  isAccessControl: boolean;
+}
+
+export function classifyAccessFailure(
+  error: unknown,
+  code?: AccessDenyCode | string
+): AccessFailure {
+  const raw = error instanceof Error ? error.message : String(error ?? "");
+  const resolved =
+    parseDenyCode(code) ?? inferDenyCode(raw) ?? inferFailureKind(raw);
+  switch (resolved) {
+    case "revoked":
+      return {
+        kind: "revoked",
+        userMessage: ACCESS_REVOKED_MESSAGE,
+        isAccessControl: true
+      };
+    case "denied":
+      return {
+        kind: "denied",
+        userMessage: ACCESS_DENIED_MESSAGE,
+        isAccessControl: true
+      };
+    case "invalid-invitation":
+      return {
+        kind: "invalid-invitation",
+        userMessage: ACCESS_INVALID_INVITE_MESSAGE,
+        isAccessControl: true
+      };
+    case "auth":
+      return {
+        kind: "auth",
+        userMessage: ACCESS_AUTH_FAILED_MESSAGE,
+        isAccessControl: true
+      };
+    case "sync-timeout":
+      return {
+        kind: "sync-timeout",
+        userMessage:
+          "CodeSync connected but document synchronization timed out. The server was reachable.",
+        isAccessControl: false
+      };
+    case "network":
+      return {
+        kind: "network",
+        userMessage:
+          "CodeSync could not reach the synchronization server. Check that it is running.",
+        isAccessControl: false
+      };
+    default:
+      return {
+        kind: "unknown",
+        userMessage: raw.trim() || "CodeSync could not complete this session.",
+        isAccessControl: false
+      };
+  }
+}
+
+function parseDenyCode(value: unknown): AccessDenyCode | undefined {
+  if (
+    value === "revoked" ||
+    value === "denied" ||
+    value === "invalid-invitation" ||
+    value === "auth"
+  ) {
+    return value;
+  }
+  return undefined;
+}
+
+function inferDenyCode(reason: string): AccessDenyCode | undefined {
+  const lower = reason.toLowerCase();
+  if (lower.includes("revok")) {
+    return "revoked";
+  }
+  if (lower.includes("denied this join") || lower.includes("host denied")) {
+    return "denied";
+  }
+  if (lower.includes("invitation")) {
+    return "invalid-invitation";
+  }
+  if (
+    lower.includes("signature") ||
+    lower.includes("challenge") ||
+    lower.includes("nonce") ||
+    lower.includes("public key")
+  ) {
+    return "auth";
+  }
+  return undefined;
+}
+
+function inferFailureKind(reason: string): AccessFailureKind {
+  const lower = reason.toLowerCase();
+  if (lower.includes("timed out waiting for yjs") || lower.includes("synchronization timed out")) {
+    return "sync-timeout";
+  }
+  if (
+    lower.includes("econnrefused") ||
+    lower.includes("enotfound") ||
+    lower.includes("is the server running") ||
+    lower.includes("could not sync with")
+  ) {
+    return "network";
+  }
+  return "unknown";
 }
 
 export function publicKeyMatchesId(

@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  ACCESS_REVOKED_MESSAGE,
+  classifyAccessFailure,
   decodeAccessMessage,
   encodeAccessMessage,
   encodePublicKey,
@@ -103,6 +105,48 @@ describe("invitations", () => {
     expect(hashInvitationToken(token)).not.toBe(token);
     expect(hashInvitationToken(token)).toBe(hashInvitationToken(token));
     expect(hashInvitationToken(`${token}x`)).not.toBe(hashInvitationToken(token));
+  });
+});
+
+describe("access failure messages", () => {
+  it("does not blame the server when a participant is revoked", () => {
+    const failure = classifyAccessFailure(
+      "The host revoked this participant.",
+      "revoked"
+    );
+    expect(failure.kind).toBe("revoked");
+    expect(failure.isAccessControl).toBe(true);
+    expect(failure.userMessage).toBe(ACCESS_REVOKED_MESSAGE);
+    expect(failure.userMessage.toLowerCase()).not.toContain("server running");
+    expect(failure.userMessage.toLowerCase()).not.toContain("could not sync");
+  });
+
+  it("distinguishes invitation, deny, auth, and sync failures", () => {
+    expect(classifyAccessFailure("Invitation is invalid or has been rotated.").kind).toBe(
+      "invalid-invitation"
+    );
+    expect(classifyAccessFailure("The host denied this join request.").kind).toBe(
+      "denied"
+    );
+    expect(classifyAccessFailure("Signature verification failed.").kind).toBe("auth");
+    expect(
+      classifyAccessFailure("Timed out waiting for Yjs sync after 15000ms").kind
+    ).toBe("sync-timeout");
+    expect(classifyAccessFailure("connect ECONNREFUSED 127.0.0.1:1234").kind).toBe(
+      "network"
+    );
+  });
+
+  it("does not treat a wrapped revoke as a downed server", () => {
+    const failure = classifyAccessFailure(
+      new Error(
+        "CodeSync could not sync with ws://127.0.0.1:1234.\nIs the server running?\nThis participant was revoked by the host."
+      ),
+      "revoked"
+    );
+    expect(failure.kind).toBe("revoked");
+    expect(failure.userMessage).toBe(ACCESS_REVOKED_MESSAGE);
+    expect(failure.userMessage.toLowerCase()).not.toContain("server running");
   });
 });
 

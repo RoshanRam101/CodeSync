@@ -6,8 +6,12 @@ import {
   VirtualProjectStore,
   findResumeWorkspaceFolder,
   findVirtualFolderAuthority,
+  parseBlockedSessions,
   parseProjectResume,
   parseVirtualResume,
+  planVirtualDocumentCleanup,
+  shouldRestoreProject,
+  withSessionBlocked,
   PROJECT_RESUME_KEY,
   VIRTUAL_RESUME_KEY
 } from "./virtualStore.js";
@@ -71,6 +75,93 @@ describe("virtual project store", () => {
     const store = new VirtualProjectStore();
     expect(store.stat("")).toBeNull();
     expect(store.readDirectory("")).toBeNull();
+  });
+
+  it("tombstones a revoked session instead of looking like a reconnect", () => {
+    const store = new VirtualProjectStore();
+    store.bind("cs-abc123", websiteDoc());
+    store.tombstone("cs-abc123", "Access to this CodeSync session was revoked by the host.");
+    expect(store.closed).toBe(true);
+    expect(store.ready).toBe(false);
+    expect(store.stat("src/main.ts")).toBe("closed");
+    expect(store.readFile("src/main.ts")).toBe("closed");
+    expect(store.readDirectory("")).toBe("closed");
+    expect(store.resolve("cs-abc123", "/src/main.ts").ok).toBe(true);
+  });
+});
+
+describe("virtual editor cleanup after access loss", () => {
+  it("closes clean virtual tabs and preserves dirty ones and unrelated files", () => {
+    const plan = planVirtualDocumentCleanup(
+      [
+        {
+          uri: "codesync://cs-abc123/src/main.ts",
+          scheme: "codesync",
+          authority: "cs-abc123",
+          dirty: false
+        },
+        {
+          uri: "codesync://cs-abc123/README.md",
+          scheme: "codesync",
+          authority: "cs-abc123",
+          dirty: true
+        },
+        {
+          uri: "file:///tmp/workspace-b/src/main.ts",
+          scheme: "file",
+          authority: "",
+          dirty: true
+        },
+        {
+          uri: "codesync://cs-other/src/main.ts",
+          scheme: "codesync",
+          authority: "cs-other",
+          dirty: false
+        }
+      ],
+      "cs-abc123"
+    );
+    expect(plan.close).toEqual(["codesync://cs-abc123/src/main.ts"]);
+    expect(plan.keepDirty).toEqual(["codesync://cs-abc123/README.md"]);
+  });
+
+  it("does not restore a revoked session after reload", () => {
+    const resume = parseProjectResume({
+      sessionId: "cs-abc123",
+      serverUrl: "ws://127.0.0.1:1234",
+      displayName: "Bob",
+      joinMode: "virtual",
+      rootUri: "codesync://cs-abc123/"
+    });
+    const blocked = withSessionBlocked(parseBlockedSessions(undefined), "cs-abc123");
+    expect(shouldRestoreProject(resume, blocked)).toBe(false);
+    expect(shouldRestoreProject(resume, {})).toBe(true);
+    expect(shouldRestoreProject(null, blocked)).toBe(false);
+  });
+
+  it("does not block restore of an unrelated session or local workspace", () => {
+    const other = parseProjectResume({
+      sessionId: "cs-def456",
+      serverUrl: "ws://127.0.0.1:1234",
+      displayName: "Bob",
+      joinMode: "checkout",
+      rootUri: "file:///tmp/workspace-b"
+    });
+    const blocked = withSessionBlocked(parseBlockedSessions(undefined), "cs-abc123");
+    expect(shouldRestoreProject(other, blocked)).toBe(true);
+    const plan = planVirtualDocumentCleanup(
+      [
+        {
+          uri: "file:///tmp/workspace-b/src/main.ts",
+          scheme: "file",
+          authority: "",
+          dirty: false
+        }
+      ],
+      "cs-abc123"
+    );
+    expect(plan.close).toEqual([]);
+    expect(plan.keepDirty).toEqual([]);
   });
 });
 

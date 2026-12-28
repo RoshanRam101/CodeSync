@@ -11,6 +11,7 @@ This repository is a **locally validated MVP**. It is not a publicly deployed pr
 [![Yjs](https://img.shields.io/badge/Yjs-CRDT-6C63FF)](https://docs.yjs.dev/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![VS Code](https://img.shields.io/badge/VS%20Code-extension-007ACC?logo=visualstudiocode&logoColor=white)](https://code.visualstudio.com/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 > There is no GitHub Actions workflow in this repository yet, so this README does not show a CI status badge.
 
@@ -80,20 +81,6 @@ flowchart LR
 **Authentication.** Every socket must answer a fresh nonce with an Ed25519 signature before it is a participant. Yjs, file trees, awareness, and locks are gated until the device is admitted.
 
 **Who is “host”?** The first successfully signed hello on a session with no persisted host becomes the session host. Display names are labels only. The machine running PostgreSQL and the WebSocket server is the synchronization host; it does not need an editor open.
-
----
-
-## Screenshots
-
-Demo captures are not in the repository yet. Add PNG files under [`docs/screenshots/`](docs/screenshots/) and link them here.
-
-| Shot | Suggested file |
-| --- | --- |
-| Two isolated editors editing the same file, with remote carets | `docs/screenshots/two-hosts.png` |
-| Host approval prompt (name + device fingerprint) | `docs/screenshots/host-approval.png` |
-| Virtual `codesync://` workspace in Explorer | `docs/screenshots/virtual-workspace.png` |
-
-Until those exist, the two-window walkthrough in [Getting Started](#getting-started) is the demo.
 
 ---
 
@@ -241,9 +228,9 @@ CodeSync/
 ├── tests/                    # Cross-package Vitest integration tests
 ├── fixtures/                 # workspace-a (Roshan) and workspace-b (Bob)
 ├── scripts/                  # Isolated Extension Development Host launchers
-├── docs/screenshots/         # Placeholder for demo captures
 ├── docker-compose.yml        # PostgreSQL 16; optional `app` profile for the server image
 ├── Dockerfile                # Sync-server image
+├── LICENSE                   # MIT
 └── .env.example              # Environment template (no secrets)
 ```
 
@@ -280,11 +267,9 @@ Do not expose the server on a public network without TLS, a private database, an
 
 Meaningful remaining release work:
 
-1. Choose and add a [LICENSE](#license) before making the GitHub repository public.
-2. Add GitHub Actions for `npm test` and `npm run build` (needed for honest CI badges).
-3. Capture the screenshots listed above.
-4. Optional: publish a VSIX for testers (not Marketplace distribution).
-5. Optional: document a private `wss://` deployment behind a TLS proxy — still not a public multi-tenant service.
+1. Add GitHub Actions for `npm test` and `npm run build` (needed for honest CI badges).
+2. Optional: publish a VSIX for testers (not Marketplace distribution).
+3. Optional: document a private `wss://` deployment behind a TLS proxy — still not a public multi-tenant service.
 
 Not planned in this pass: version history, OAuth, a hosted SaaS, or a browser IDE.
 
@@ -308,7 +293,7 @@ Copy `.env.example` to `.env`. `.env` is gitignored.
 
 ## License
 
-No `LICENSE` file is in the repository yet. Choose one (MIT, Apache-2.0, or another) before making the GitHub repository public. **This README does not select a license.**
+CodeSync is licensed under the [MIT License](LICENSE).
 
 ---
 

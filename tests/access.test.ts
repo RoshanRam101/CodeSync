@@ -25,7 +25,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import * as syncProtocol from "y-protocols/sync";
 import * as Y from "yjs";
-import { ensureTestPostgres, waitFor } from "./helpers.js";
+import { WebsocketProvider } from "y-websocket";
+import { ensureTestPostgres, waitFor, waitForSync } from "./helpers.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TEST_DATABASE_URL =
@@ -304,6 +305,85 @@ describe("host-approved participant access", () => {
     expect(hasProjectData(freshInbox)).toBe(false);
   });
 
+  it("completes y-websocket sync for the authenticated session creator", async () => {
+    const server = await start();
+    const sessionId = generateSessionId();
+    const host = generateDeviceIdentity();
+    const ydoc = new Y.Doc();
+    const provider = new WebsocketProvider(server.url, sessionId, ydoc, {
+      WebSocketPolyfill: WebSocket as unknown as typeof globalThis.WebSocket,
+      disableBc: true,
+      connect: false
+    });
+    const access = attachYjsAccess(provider, host, sessionId, "");
+    provider.connect();
+    try {
+      await waitFor(
+        () => access.role === "host",
+        6_000,
+        "Timed out waiting for the creator to be admitted as host"
+      );
+      await waitForSync(provider, 8_000);
+      expect(provider.synced).toBe(true);
+      expect(access.role).toBe("host");
+      expect(access.clientRole).toBeUndefined();
+    } finally {
+      provider.destroy();
+      ydoc.destroy();
+    }
+  });
+
+  it("does not sync a pending joiner through y-websocket before host approval", async () => {
+    const server = await start();
+    const sessionId = generateSessionId();
+    const hostIdentity = generateDeviceIdentity();
+    const hostDoc = new Y.Doc();
+    const hostProvider = new WebsocketProvider(server.url, sessionId, hostDoc, {
+      WebSocketPolyfill: WebSocket as unknown as typeof globalThis.WebSocket,
+      disableBc: true,
+      connect: false
+    });
+    const hostAccess = attachYjsAccess(hostProvider, hostIdentity, sessionId, "");
+    hostProvider.connect();
+    try {
+      await waitFor(() => hostAccess.role === "host", 6_000);
+      await waitForSync(hostProvider, 8_000);
+      const invitation = hostAccess.invitation;
+      expect(invitation).toMatch(/^inv-[0-9a-f]{64}$/);
+
+      const bob = generateDeviceIdentity();
+      const bobDoc = new Y.Doc();
+      const bobProvider = new WebsocketProvider(server.url, sessionId, bobDoc, {
+        WebSocketPolyfill: WebSocket as unknown as typeof globalThis.WebSocket,
+        disableBc: true,
+        connect: false
+      });
+      const bobAccess = attachYjsAccess(
+        bobProvider,
+        bob,
+        sessionId,
+        invitation ?? ""
+      );
+      bobProvider.connect();
+      try {
+        await waitFor(
+          () => bobAccess.status === "pending",
+          6_000,
+          "Timed out waiting for pending status"
+        );
+        await sleep(400);
+        expect(bobProvider.synced).toBe(false);
+        expect(bobAccess.role).toBeUndefined();
+      } finally {
+        bobProvider.destroy();
+        bobDoc.destroy();
+      }
+    } finally {
+      hostProvider.destroy();
+      hostDoc.destroy();
+    }
+  });
+
   it("does not grant host powers from a display name or client-supplied role", async () => {
     const server = await start();
     const sessionId = generateSessionId();
@@ -451,6 +531,101 @@ interface Inbox {
 }
 
 const inboxes = new WeakMap<WebSocket, Inbox>();
+
+function attachYjsAccess(
+  provider: WebsocketProvider,
+  identity: DeviceIdentity,
+  sessionId: string,
+  invitation: string
+): {
+  role?: "host" | "collaborator";
+  status?: string;
+  invitation?: string;
+  clientRole: undefined;
+} {
+  const state: {
+    role?: "host" | "collaborator";
+    status?: string;
+    invitation?: string;
+    clientRole: undefined;
+  } = { clientRole: undefined };
+
+  const hook = (): void => {
+    const ws = (
+      provider as unknown as {
+        ws?: {
+          onmessage: ((event: { data: unknown }) => void) | null;
+          send: (data: Uint8Array) => void;
+          readyState: number;
+          __codesyncAccess?: boolean;
+        };
+      }
+    ).ws;
+    if (!ws || ws.__codesyncAccess) {
+      return;
+    }
+    ws.__codesyncAccess = true;
+    const previous = ws.onmessage;
+    ws.onmessage = (event: { data: unknown }) => {
+      const bytes = toBytesFromUnknown(event.data);
+      if (bytes && peekMessageType(bytes) === MESSAGE_ACCESS) {
+        const parsed = decodeAccessMessage(bytes);
+        if (parsed?.type === "challenge") {
+          ws.send(
+            encodeAccessMessage({
+              type: "hello",
+              publicKey: encodePublicKey(identity.publicKeySpki),
+              signature: signAccessChallenge(
+                identity.privateKeyPkcs8,
+                sessionId,
+                parsed.nonce
+              ),
+              nonce: parsed.nonce,
+              displayName: invitation ? "Bob" : "Alice",
+              invitation
+            })
+          );
+        }
+        if (parsed?.type === "admitted") {
+          state.role = parsed.role;
+          state.status = "admitted";
+          state.invitation = parsed.invitation ?? state.invitation;
+        }
+        if (parsed?.type === "pending") {
+          state.status = "pending";
+        }
+        if (parsed?.type === "denied") {
+          state.status = "denied";
+        }
+        return;
+      }
+      if (typeof previous === "function") {
+        previous.call(ws, event);
+      }
+    };
+  };
+
+  hook();
+  provider.on("status", (event: { status: string }) => {
+    if (event.status === "connected") {
+      hook();
+    }
+  });
+  return state;
+}
+
+function toBytesFromUnknown(data: unknown): Uint8Array | null {
+  if (data instanceof Uint8Array) {
+    return data;
+  }
+  if (data instanceof ArrayBuffer) {
+    return new Uint8Array(data);
+  }
+  if (typeof Buffer !== "undefined" && Buffer.isBuffer(data)) {
+    return new Uint8Array(data);
+  }
+  return null;
+}
 
 function listen(socket: WebSocket): Inbox {
   const existing = inboxes.get(socket);

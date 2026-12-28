@@ -1546,7 +1546,7 @@ export class SessionController implements vscode.Disposable {
         message: `Waiting for host approval · ${access.state.fingerprint}`
       });
     }
-    if (access.isAdmitted && current?.syncedOnce) {
+    if (access.isAdmitted && current) {
       current.presence.setConnection("connected");
     }
     this.refreshPresenceUi();

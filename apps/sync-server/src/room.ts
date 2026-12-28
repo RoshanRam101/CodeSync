@@ -80,6 +80,7 @@ export class CollaborationRoom {
   private pendingBroadcasts: PendingBroadcast[] = [];
   private expireTimer: ReturnType<typeof setInterval> | undefined;
   private readonly admitted = new Set<WebSocket>();
+  private readonly preAdmitMessages = new Map<WebSocket, Uint8Array[]>();
 
   private constructor(
     readonly name: string,
@@ -165,6 +166,7 @@ export class CollaborationRoom {
     }
     this.connections.delete(socket);
     this.admitted.delete(socket);
+    this.preAdmitMessages.delete(socket);
     this.access?.detach(socket);
     const released = this.locks.detach(socket);
     if (controlledIds.size > 0) {
@@ -291,6 +293,7 @@ export class CollaborationRoom {
         return;
       }
       if (!this.isAdmitted(socket)) {
+        this.queuePreAdmit(socket, messageType, message);
         return;
       }
       switch (messageType) {
@@ -564,7 +567,13 @@ export class CollaborationRoom {
     }
     this.admitted.add(socket);
     const ownerId = this.locks.ownerIdFor(socket);
+    // y-websocket sets `synced` only after sync step 2. Pre-admit client
+    // step 1 was dropped, so dump state first, then request their vector.
+    if (this.access) {
+      this.sendSyncStep2(socket);
+    }
     this.sendSyncStep1(socket);
+    this.replayPreAdmit(socket);
     this.sendAwarenessSnapshot(socket);
     if (ownerId) {
       this.sendLockMessage(socket, {
@@ -638,6 +647,44 @@ export class CollaborationRoom {
     encoding.writeVarUint(encoder, MESSAGE_SYNC);
     syncProtocol.writeSyncStep1(encoder, this.doc);
     send(socket, encoding.toUint8Array(encoder));
+  }
+
+  private sendSyncStep2(socket: WebSocket): void {
+    const encoder = encoding.createEncoder();
+    encoding.writeVarUint(encoder, MESSAGE_SYNC);
+    syncProtocol.writeSyncStep2(encoder, this.doc);
+    send(socket, encoding.toUint8Array(encoder));
+  }
+
+  private queuePreAdmit(
+    socket: WebSocket,
+    messageType: number,
+    message: Uint8Array
+  ): void {
+    if (
+      messageType !== MESSAGE_SYNC &&
+      messageType !== MESSAGE_AWARENESS &&
+      messageType !== MESSAGE_QUERY_AWARENESS
+    ) {
+      return;
+    }
+    const queued = this.preAdmitMessages.get(socket) ?? [];
+    if (queued.length >= 16) {
+      return;
+    }
+    queued.push(Uint8Array.from(message));
+    this.preAdmitMessages.set(socket, queued);
+  }
+
+  private replayPreAdmit(socket: WebSocket): void {
+    const queued = this.preAdmitMessages.get(socket);
+    this.preAdmitMessages.delete(socket);
+    if (!queued) {
+      return;
+    }
+    for (const message of queued) {
+      this.handleMessage(socket, message);
+    }
   }
 
   private sendAwarenessSnapshot(socket: WebSocket): void {

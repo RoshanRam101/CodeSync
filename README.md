@@ -4,8 +4,6 @@
 
 CodeSync is a VS Code–compatible editor extension that lets multiple developers edit the same files at the same time. Shared state lives on a **synchronization server** and in **PostgreSQL**, not on one person’s machine. Collaborators can disconnect, reconnect, and keep working without a Live Share–style host laptop staying online.
 
-This repository is a **locally validated MVP**. It is not a publicly deployed production service, and it is not a drop-in replacement for Visual Studio Live Share.
-
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Node.js](https://img.shields.io/badge/Node.js-20%2B-339933?logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Yjs](https://img.shields.io/badge/Yjs-CRDT-6C63FF)](https://docs.yjs.dev/)

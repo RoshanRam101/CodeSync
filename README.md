@@ -13,8 +13,6 @@ This repository is a **locally validated MVP**. It is not a publicly deployed pr
 [![VS Code](https://img.shields.io/badge/VS%20Code-extension-007ACC?logo=visualstudiocode&logoColor=white)](https://code.visualstudio.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-> There is no GitHub Actions workflow in this repository yet, so this README does not show a CI status badge.
-
 ---
 
 ## Overview
@@ -143,30 +141,42 @@ Cursor/Grok Build cannot run two Extension Development Host debug sessions in on
 npm run dev:hosts
 ```
 
-That builds the extension and opens:
+That builds the extension and opens two **sample fixtures** included for local testing:
 
-| Window | Fixture | Display name |
-| --- | --- | --- |
-| A | `fixtures/workspace-a` | Roshan |
-| B | `fixtures/workspace-b` | Bob |
+| Window | Fixture | Sample project | Example display name |
+| --- | --- | --- | --- |
+| A | `fixtures/workspace-a` | Website | Roshan |
+| B | `fixtures/workspace-b` | Calculator | Bob |
+
+**Roshan** and **Bob** are fixture labels (`codesync.displayName` in each sample workspace), not real identities and not required names. Use any display name in your own sessions.
 
 Do **not** start **Extension Host A** and **Extension Host B** from Run and Debug at the same time.
 
 ### 5. Start a session, invite, approve, and edit
 
-**File session (fastest two-way check)**
+**Your own project**
+
+1. Start PostgreSQL and the sync server as above.
+2. Open the folder you want to share. The default `codesync.serverUrl` is `ws://127.0.0.1:1234`. Set `codesync.displayName` or you will be prompted when the session starts.
+3. Command Palette → **CodeSync: Start Project Collaboration**. That command shares the currently opened folder. The session ID and invitation are copied.
+4. On a second editor (another machine, or a second host from `npm run dev:hosts`): **CodeSync: Join Project Collaboration** → paste the ID and `inv-…` invitation → the session host must **Approve** the device fingerprint before any files are sent.
+5. For a single open file instead of a folder: **CodeSync: Start Collaboration Session** / **Join Collaboration Session**.
+
+**Fixture walkthrough (reproducible demo)**
+
+File session:
 
 1. In window A, open `shared.txt`.
 2. Command Palette → **CodeSync: Start Collaboration Session**. The session ID and invitation are copied.
 3. In window B, open `shared.txt` → **CodeSync: Join Collaboration Session** → paste the session ID and `inv-…` token.
-4. Window A must **Approve** Bob’s device fingerprint. Until then, B receives no document data.
+4. Window A must **Approve** the joiner’s device fingerprint. Until then, B receives no document data.
 5. Type in A; B updates. Type in B; A updates.
 
-**Project session (virtual workspace)**
+Project session (virtual workspace):
 
-1. Window A: **CodeSync: Start Project Collaboration** from the Website fixture.
+1. Window A: **CodeSync: Start Project Collaboration** from the Website fixture (`fixtures/workspace-a`).
 2. Window B: **CodeSync: Join Project Collaboration** → ID + invitation → A approves → **Open Virtual Workspace**.
-3. B sees a `CodeSync cs-…` folder with A’s shared tree. B’s local Calculator files on disk must not change.
+3. B sees a `CodeSync cs-…` folder with A’s shared tree. B’s local Calculator files on disk (`fixtures/workspace-b`) must not change.
 4. Edit a virtual file in B; A’s local file updates.
 
 The invitation is a secret. The session host should verify the fingerprint out of band when the project is confidential.
@@ -226,7 +236,7 @@ CodeSync/
 ├── packages/
 │   └── shared/               # Protocol, IDs, CRDT helpers, access crypto, project model
 ├── tests/                    # Cross-package Vitest integration tests
-├── fixtures/                 # workspace-a (Roshan) and workspace-b (Bob)
+├── fixtures/                 # Sample Website (A) and Calculator (B) workspaces for local testing
 ├── scripts/                  # Isolated Extension Development Host launchers
 ├── docker-compose.yml        # PostgreSQL 16; optional `app` profile for the server image
 ├── Dockerfile                # Sync-server image
@@ -237,6 +247,32 @@ CodeSync/
 npm workspaces: `codesync`, `@codesync/sync-server`, `@codesync/shared`.
 
 ---
+
+## Current Limitations
+
+CodeSync is a **local MVP**. Core collaboration, persistence, and host-approved access have automated tests; two-window editor flows have been exercised locally. That is not the same as a hardened public deployment.
+
+**Not in this repository today**
+
+- Public hosting, cross-device validation, and Marketplace / VSIX distribution
+- GitHub Actions CI (hence no build badge)
+- Version history / snapshot rewind
+- Independent security audit
+- Per-IP or per-connection rate limits on HTTP, WebSocket upgrades, or Yjs messages; TLS in-process; or size caps on **Yjs document updates** on the server. Oversized awareness, access, and lock frames are already rejected (payload bounds, not request-rate limiting)
+- A browser IDE
+
+**Product limits that still apply locally**
+
+- Virtual workspaces are not ordinary folders. TypeScript, Git, the terminal, and many extensions expect `file://`. Use Create Local Copy when you need those tools.
+- Binary files and text files over 512 KB are not merged collaboratively.
+- The Yjs handshake still ships the whole room; virtual join only skips writing that snapshot onto the joiner’s existing disk.
+- Protected editing coordinates connected clients. It is not authenticated access control (invitations and approval are).
+- After revocation, VS Code may still probe `codesync://…/.vscode` while a folder is removed. The provider stays registered and returns unavailable rather than ENOPRO.
+
+Do not expose the server on a public network without TLS, a private database, and treating invitations as secrets.
+
+---
+
 ## Roadmap
 
 Meaningful remaining release work:
